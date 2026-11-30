@@ -4,11 +4,11 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../models/food_product.dart';
-
+import '../config.dart';
 class LocalFoodService {
   static Database? _productsDb;
   static const String _dbFileName = 'products.db';
-  static const String _serverUrl = 'http://192.168.1.92:8888/products.db.gz';
+  static const String _serverUrl = AppConfig.productsDbUrl;
 
   Future<bool> isDbAvailable() async {
     final dir = await getApplicationDocumentsDirectory();

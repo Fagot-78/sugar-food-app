@@ -6,7 +6,7 @@ import 'screens/summary_screen.dart';
 import 'screens/settings_screen.dart';
 import 'services/sync_service.dart';
 import 'database/database_helper.dart';
-
+import 'config.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const SugarFoodApp());
@@ -72,8 +72,8 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
 
   Future<void> _initSync() async {
     final syncService = SyncService(
-      baseUrl: 'http://192.168.1.92:8888',
-      token: 'sugar-app-token-2024',
+      baseUrl: AppConfig.serverBaseUrl,
+      token: AppConfig.syncToken,
     );
     await syncService.startPeriodicSync();
     _syncService = syncService;

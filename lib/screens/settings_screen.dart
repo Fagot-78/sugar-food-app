@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import '../database/database_helper.dart';
 import '../services/local_food_service.dart';
-
+import '../config.dart';
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
 
@@ -51,7 +51,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: const Text('Загрузить базу продуктов?'),
         content: const Text(
           'Будет скачан файл ~200 МБ с локального сервера '
-          '192.168.1.92. Убедитесь, что вы подключены к той же сети.',
+          '${AppConfig.serverBaseUrl}. Убедитесь, что вы подключены к той же сети.',
         ),
         actions: [
           TextButton(
@@ -253,7 +253,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: const Text('Загрузить базу продуктов'),
                   subtitle: _dbAvailable
                       ? Text('Установлена: $_dbSizeMb МБ')
-                      : const Text('Скачать с локального сервера (192.168.1.92)'),
+                      : const Text('Скачать с локального сервера (${AppConfig.serverBaseUrl})'),
                   trailing: _isDownloading
                       ? SizedBox(
                           width: 24,
@@ -292,7 +292,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ListTile(
                   leading: const Icon(Icons.cloud_sync),
                   title: const Text('Синхронизация'),
-                  subtitle: const Text('Сервер: 192.168.1.92'),
+                  subtitle: const Text('Сервер: ${AppConfig.serverBaseUrl}'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => _showSyncInfo(context),
                 ),
@@ -339,7 +339,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       applicationName: 'Дневник сахара и питания',
       applicationVersion: '1.0.0',
       children: [
-        const Text('Сервер синхронизации: http://192.168.1.92:8888'),
+        const Text('Сервер синхронизации: ${AppConfig.serverBaseUrl}'),
         const SizedBox(height: 8),
         const Text('Данные синхронизируются автоматически '
             'при подключении к локальной сети.'),

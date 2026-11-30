@@ -49,3 +49,4 @@ build/
 keystore.properties
 *.jks
 *.keystore
+lib/config_secrets.dart
