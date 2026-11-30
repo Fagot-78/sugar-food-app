@@ -46,3 +46,6 @@ app.*.map.json
 nginx-apk/
 build/
 build/
+keystore.properties
+*.jks
+*.keystore

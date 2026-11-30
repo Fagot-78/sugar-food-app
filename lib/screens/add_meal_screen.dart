@@ -7,7 +7,8 @@ import '../models/food_product.dart';
 import 'dart:async';
 
 class AddMealScreen extends StatefulWidget {
-  const AddMealScreen({super.key});
+  final DateTime? initialDateTime;
+  const AddMealScreen({super.key, this.initialDateTime});
   @override
   State<AddMealScreen> createState() => _AddMealScreenState();
 }
@@ -15,6 +16,7 @@ class AddMealScreen extends StatefulWidget {
 class _AddMealScreenState extends State<AddMealScreen> {
   final _db = DatabaseHelper.instance;
   String _mealType = '\u0417\u0430\u0432\u0442\u0440\u0430\u043a';
+  DateTime _selectedDateTime;
   final List<MealProductItem> _items = [];
   bool _isLoading = false;
 
@@ -26,6 +28,12 @@ class _AddMealScreenState extends State<AddMealScreen> {
     '\u0423\u0436\u0438\u043d',
     '\u041f\u0435\u0440\u0435\u043a\u0443\u0441',
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedDateTime = widget.initialDateTime ?? DateTime.now();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -48,6 +56,30 @@ class _AddMealScreenState extends State<AddMealScreen> {
               onChanged: (v) => setState(() => _mealType = v!),
             ),
           ),
+          // Date and time selector
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => _selectDate(context),
+                    icon: const Icon(Icons.calendar_today),
+                    label: Text('${_selectedDateTime.day.toString().padLeft(2, '0')}.${_selectedDateTime.month.toString().padLeft(2, '0')}.${_selectedDateTime.year}'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => _selectTime(context),
+                    icon: const Icon(Icons.access_time),
+                    label: Text('${_selectedDateTime.hour.toString().padLeft(2, '0')}:${_selectedDateTime.minute.toString().padLeft(2, '0')}'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
           // Products list
           Expanded(child: _items.isEmpty
             ? const Center(child: Text('\u041d\u0435\u0442 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043d\u044b\u0445 \u043f\u0440\u043e\u0434\u0443\u043a\u0442\u043e\u0432'))
@@ -92,13 +124,19 @@ class _AddMealScreenState extends State<AddMealScreen> {
             child: Row(
               children: [
                 Expanded(child: OutlinedButton(
-                  onPressed: () => Navigator.pop(context),
+                  onPressed: _isLoading ? null : () => Navigator.pop(context),
                   child: const Text('\u041e\u0442\u043c\u0435\u043d\u0430'),
                 )),
                 const SizedBox(width: 16),
                 Expanded(child: FilledButton(
-                  onPressed: _items.isEmpty ? null : () => _save(context),
-                  child: const Text('\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c'),
+                  onPressed: (_items.isEmpty || _isLoading) ? null : () => _save(context),
+                  child: _isLoading
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c'),
                 )),
               ],
             ),
@@ -117,6 +155,44 @@ class _AddMealScreenState extends State<AddMealScreen> {
         Text(value, style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
       ],
     );
+  }
+
+  Future<void> _selectDate(BuildContext context) async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDateTime,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2030),
+    );
+    if (picked != null) {
+      setState(() {
+        _selectedDateTime = DateTime(
+          picked.year,
+          picked.month,
+          picked.day,
+          _selectedDateTime.hour,
+          _selectedDateTime.minute,
+        );
+      });
+    }
+  }
+
+  Future<void> _selectTime(BuildContext context) async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(_selectedDateTime),
+    );
+    if (picked != null) {
+      setState(() {
+        _selectedDateTime = DateTime(
+          _selectedDateTime.year,
+          _selectedDateTime.month,
+          _selectedDateTime.day,
+          picked.hour,
+          picked.minute,
+        );
+      });
+    }
   }
 
   Future<void> _addProduct(BuildContext context) async {
@@ -165,15 +241,44 @@ class _AddMealScreenState extends State<AddMealScreen> {
   }
 
   Future<void> _save(BuildContext context) async {
+    print('=== НАЧАЛО СОХРАНЕНИЯ ===');
+    print('Тип приёма пищи: $_mealType');
+    print('Дата/время: $_selectedDateTime');
+    print('Количество продуктов: ${_items.length}');
+    for (int i = 0; i < _items.length; i++) {
+      print('  Продукт $i: ${_items[i].productName}, вес=${_items[i].weightG}г');
+    }
+
     setState(() => _isLoading = true);
-    final entry = MealEntry(
-      dateTime: DateTime.now(),
-      mealType: _mealType,
-      items: List.from(_items),
-    );
-    await _db.insertMealEntry(entry);
-    setState(() => _isLoading = false);
-    if (context.mounted) Navigator.pop(context, true);
+    try {
+      final entry = MealEntry(
+        dateTime: _selectedDateTime,
+        mealType: _mealType,
+        items: List.from(_items),
+      );
+      print('MealEntry создан, вызываем insertMealEntry...');
+      final id = await _db.insertMealEntry(entry);
+      print('insertMealEntry вернул id=$id');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('\u041f\u0440\u0438\u0435\u043c \u043f\u0438\u0449\u0438 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d')),
+        );
+        Navigator.pop(context, true);
+      }
+    } catch (e, stackTrace) {
+      print('=== ОШИБКА СОХРАНЕНИЯ ===');
+      print('Ошибка: $e');
+      print('Stack trace: $stackTrace');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('\u041e\u0448\u0438\u0431\u043a\u0430: $e')),
+          duration: const Duration(seconds: 5),
+        );
+      }
+    } finally {
+      print('=== КОНЕЦ СОХРАНЕНИЯ ===');
+      if (mounted) setState(() => _isLoading = false);
+    }
   }
 }
 

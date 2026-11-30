@@ -13,11 +13,6 @@
 
 
 ## Keystore
-- Файл: 
-- storePassword: **sugar123**
-- keyPassword: **sugar123**
-- keyAlias: **upload**
-
 ## Повышение версии
 
 Измените в :
