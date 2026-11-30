@@ -1,20 +1,19 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../models/food_product.dart';
-import '../services/food_api_service.dart';
 import '../services/local_food_service.dart';
 import '../database/database_helper.dart';
 
+class SearchResult {
+  final List<FoodProduct> products;
+  SearchResult({required this.products});
+}
+
 class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
-  final FoodApiService _apiService = FoodApiService();
   final LocalFoodService _localService = LocalFoodService();
   final DatabaseHelper _db = DatabaseHelper.instance;
   Timer? _debounce;
   String _debouncedQuery = '';
-  int _buildVersion = 0;
-  final ValueNotifier<SearchProgress> _progressNotifier =
-      ValueNotifier(SearchProgress());
   Future<SearchResult>? _searchFuture;
 
   @override
@@ -38,9 +37,8 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   @override
   Widget buildResults(BuildContext context) {
-    // FIX: Force fresh search when Enter pressed
     if (query.isNotEmpty) {
-      _debouncedQuery = ''; // reset to force re-search
+      _debouncedQuery = '';
       _searchFuture = _searchProducts(query);
       showSuggestions(context);
     }
@@ -59,14 +57,11 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     _debounce = Timer(const Duration(milliseconds: 500), () {
       if (_debouncedQuery != currentQuery) {
         _debouncedQuery = currentQuery;
-        _buildVersion++;
-        _apiService.cancel();
         _searchFuture = _searchProducts(_debouncedQuery);
         showSuggestions(context);
       }
     });
 
-    // Show spinner if query changed but debounce hasn't fired yet
     if (_debouncedQuery != query) {
       return const Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -77,7 +72,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       );
     }
 
-    // Show search view with existing future
     return _buildSearchView(context);
   }
 
@@ -95,8 +89,8 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
     // 2. Search manual products from app database
     try {
-      final manualMaps = await _db.searchManualProducts(query);
-      for (final m in manualMaps) {
+      final manualProducts = await _db.searchManualProducts(query);
+      for (final m in manualProducts) {
         allProducts.add(FoodProduct(
           name: m.name,
           calories100g: m.calories100g,
@@ -109,68 +103,25 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       }
     } catch (_) {}
 
-    if (allProducts.isNotEmpty) {
-      return SearchResult(products: allProducts);
-    }
-
-    // 3. Check if OFF is disabled
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final offEnabled = prefs.getBool('off_api_enabled') ?? true;
-      if (!offEnabled) {
-        return SearchResult(products: []);
-      }
-    } catch (_) {}
-
-    // 4. Fallback to API
-    return _apiService.searchProducts(query, progressNotifier: _progressNotifier);
+    return SearchResult(products: allProducts);
   }
 
   Widget _buildSearchView(BuildContext context) {
-    return ValueListenableBuilder<SearchProgress>(
-      valueListenable: _progressNotifier,
-      builder: (context, progress, _) {
-        if (progress.isActive) {
-          return _buildProgressView(context, progress);
+    return FutureBuilder<SearchResult>(
+      future: _searchFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Center(child: CircularProgressIndicator());
         }
-        return FutureBuilder<SearchResult>(
-          future: _searchFuture,
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            if (snapshot.hasError) {
-              return _buildErrorView(context);
-            }
-            final result = snapshot.data;
-            if (result == null || result.products.isEmpty) {
-              return _buildEmptyView(context);
-            }
-            return _buildResultsList(result.products);
-          },
-        );
+        if (snapshot.hasError) {
+          return _buildErrorView(context);
+        }
+        final result = snapshot.data;
+        if (result == null || result.products.isEmpty) {
+          return _buildEmptyView(context);
+        }
+        return _buildResultsList(result.products);
       },
-    );
-  }
-
-  Widget _buildProgressView(BuildContext context, SearchProgress progress) {
-    return Center(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        const CircularProgressIndicator(),
-        const SizedBox(height: 16),
-        Text(progress.message, style: const TextStyle(fontSize: 16)),
-        const SizedBox(height: 24),
-        ElevatedButton.icon(
-          onPressed: () {
-            _apiService.cancel();
-            _progressNotifier.value = SearchProgress();
-            _searchFuture = Future.value(SearchResult(products: []));
-            showSuggestions(context);
-          },
-          icon: const Icon(Icons.cancel),
-          label: const Text('\u041e\u0442\u043c\u0435\u043d\u0438\u0442\u044c'),
-        ),
-      ]),
     );
   }
 
@@ -179,7 +130,9 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         const Icon(Icons.search_off, size: 64, color: Colors.grey),
         const SizedBox(height: 16),
-        const Text('\u041f\u0440\u043e\u0434\u0443\u043a\u0442\u044b \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u044b'),
+        const Text('\u041f\u0440\u043e\u0434\u0443\u043a\u0442\u044b \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u044b \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u043e'),
+        const SizedBox(height: 8),
+        const Text('\u041f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0434\u0440\u0443\u0433\u043e\u0439 \u0437\u0430\u043f\u0440\u043e\u0441', style: TextStyle(color: Colors.grey)),
       ]),
     );
   }
@@ -187,9 +140,9 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   Widget _buildErrorView(BuildContext context) {
     return Center(
       child: Column(mainAxisSize: MainAxisSize.min, children: [
-        const Icon(Icons.cloud_off, size: 64, color: Colors.orange),
+        const Icon(Icons.error_outline, size: 64, color: Colors.orange),
         const SizedBox(height: 16),
-        const Text('\u0421\u0435\u0440\u0432\u0438\u0441 Open Food Facts \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u0435\u043d'),
+        const Text('\u041e\u0448\u0438\u0431\u043a\u0430 \u043f\u043e\u0438\u0441\u043a\u0430'),
         const SizedBox(height: 12),
         ElevatedButton.icon(
           onPressed: () {
@@ -232,4 +185,3 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     );
   }
 }
-
