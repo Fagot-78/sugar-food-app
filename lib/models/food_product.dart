@@ -1,4 +1,5 @@
 class FoodProduct {
+  final int? id;
   final String name;
   final String? barcode;
   final double? calories100g;
@@ -11,6 +12,7 @@ class FoodProduct {
   final Map<String, dynamic>? raw;
 
   FoodProduct({
+    this.id,
     required this.name,
     this.barcode,
     this.calories100g,
@@ -25,6 +27,7 @@ class FoodProduct {
 
   factory FoodProduct.fromJson(Map<String, dynamic> json) {
     return FoodProduct(
+      id: json['id'] as int?,
       name: json['name'] as String? ?? json['product_name'] as String? ?? '',
       barcode: json['barcode'] as String? ?? json['code'] as String?,
       calories100g: (json['calories100g'] as num?)?.toDouble() ??
@@ -49,6 +52,7 @@ class FoodProduct {
   }
 
   Map<String, dynamic> toJson() => {
+        if (id != null) 'id': id,
         'name': name,
         if (barcode != null) 'barcode': barcode,
         if (calories100g != null) 'calories100g': calories100g,

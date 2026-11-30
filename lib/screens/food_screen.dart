@@ -287,7 +287,6 @@ class _FoodScreenState extends State<FoodScreen> {
     );
   }
 
-  // Компактная однострочная панель итогов: не залезает под FAB
   Widget _buildDailyTotal(
       ThemeData theme, List<MealEntry> meals, List<FoodEntry> entries) {
     final cal = meals.fold(0.0, (s, m) => s + m.totalCalories) +
@@ -301,7 +300,7 @@ class _FoodScreenState extends State<FoodScreen> {
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(16, 10, 84, 10), // right 84 => под FAB
+      padding: const EdgeInsets.fromLTRB(16, 10, 84, 10),
       decoration: BoxDecoration(
         color: Colors.green.shade50,
         border: Border(top: BorderSide(color: Colors.grey.shade300)),
@@ -376,26 +375,125 @@ class _FoodScreenState extends State<FoodScreen> {
             const Divider(height: 1),
             ListTile(
               leading: const Icon(Icons.edit),
-              title: const Text('Добавить продукт вручную'),
+              title: const Text('Мои продукты'),
+              subtitle: const Text('Управление ручными продуктами'),
               onTap: () {
                 Navigator.pop(ctx);
-                _addManualProduct(context);
-              },
-            ),
-            const Divider(height: 1),
-            ListTile(
-              leading: const Icon(Icons.add_circle_outline),
-              title: const Text('Добавить разовую запись'),
-              subtitle: const Text('Один продукт, без привязки к приёму'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _searchProduct(context);
+                _showManualProductsList(context);
               },
             ),
           ],
         ),
       ),
     );
+  }
+
+  Future<void> _showManualProductsList(BuildContext context) async {
+    final products = await _db.getAllManualProducts();
+    
+    if (!context.mounted) return;
+    
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        initialChildSize: 0.6,
+        minChildSize: 0.3,
+        maxChildSize: 0.9,
+        expand: false,
+        builder: (context, scrollController) => Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: Colors.grey.shade300)),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text('Мои продукты (${products.length})',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  IconButton(
+                    icon: const Icon(Icons.add_circle),
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _addManualProduct(context);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: products.isEmpty
+                  ? const Center(child: Text('Нет ручных продуктов'))
+                  : ListView.builder(
+                      controller: scrollController,
+                      itemCount: products.length,
+                      itemBuilder: (context, index) {
+                        final product = products[index];
+                        return ListTile(
+                          title: Text(product.name),
+                          subtitle: Text(
+                            '${product.calories100g?.toStringAsFixed(0) ?? 0} ккал · Б${product.proteins100g?.toStringAsFixed(1) ?? 0} Ж${product.fats100g?.toStringAsFixed(1) ?? 0} У${product.carbs100g?.toStringAsFixed(1) ?? 0}',
+                          ),
+                          trailing: IconButton(
+                            icon: const Icon(Icons.delete),
+                            onPressed: () async {
+                              final confirmed = await showDialog<bool>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: const Text('Удалить продукт?'),
+                                  content: Text('Удалить "${product.name}"?'),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(ctx, false),
+                                      child: const Text('Отмена'),
+                                    ),
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(ctx, true),
+                                      child: const Text('Удалить'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (confirmed == true) {
+                                await _db.deleteManualProduct(product.id!);
+                                Navigator.pop(ctx);
+                                _showManualProductsList(context);
+                              }
+                            },
+                          ),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            _editManualProduct(context, product);
+                          },
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editManualProduct(BuildContext context, FoodProduct product) async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (ctx) => _ManualProductDialog(existing: product),
+    );
+    if (result != null) {
+      final updated = FoodProduct(
+        name: result['name'] as String,
+        calories100g: result['calories'] as double?,
+        proteins100g: result['proteins'] as double?,
+        fats100g: result['fats'] as double?,
+        carbs100g: result['carbs'] as double?,
+        sugar100g: result['sugar'] as double?,
+        isManual: true,
+      );
+      await _db.updateManualProduct(updated, product.id!);
+    }
   }
 
   Future<void> _editMeal(MealEntry meal) async {
@@ -412,18 +510,14 @@ class _FoodScreenState extends State<FoodScreen> {
       delegate: FoodSearchDelegate(),
     );
     if (product != null) {
-      if (product.isManual && product.name.isEmpty) {
-        _addManualProduct(context);
-      } else {
-        _addFoodEntry(context, product);
-      }
+      _addFoodEntry(context, product);
     }
   }
 
   Future<void> _addManualProduct(BuildContext context) async {
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (ctx) => _ManualProductDialog(),
+      builder: (ctx) => const _ManualProductDialog(),
     );
     if (result != null) {
       final product = FoodProduct(
@@ -435,7 +529,7 @@ class _FoodScreenState extends State<FoodScreen> {
         sugar100g: result['sugar'] as double?,
         isManual: true,
       );
-      _addFoodEntry(context, product);
+      await _db.insertManualProduct(product);
     }
   }
 
@@ -449,6 +543,7 @@ class _FoodScreenState extends State<FoodScreen> {
       final entry =
           FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
       await _db.insertFoodEntry(entry);
+      await _db.recordProductUsage(product.name);
       _loadAllData();
     }
   }
@@ -544,18 +639,32 @@ class _GramsDialogState extends State<_GramsDialog> {
 }
 
 class _ManualProductDialog extends StatefulWidget {
+  final FoodProduct? existing;
+  const _ManualProductDialog({this.existing});
   @override
   State<_ManualProductDialog> createState() => _ManualProductDialogState();
 }
 
 class _ManualProductDialogState extends State<_ManualProductDialog> {
   final _formKey = GlobalKey<FormState>();
-  final _nameC = TextEditingController();
+  late TextEditingController _nameC;
   final _calC = TextEditingController();
   final _protC = TextEditingController();
   final _fatC = TextEditingController();
   final _carbC = TextEditingController();
   final _sugC = TextEditingController();
+  
+  @override
+  void initState() {
+    super.initState();
+    _nameC = TextEditingController(text: widget.existing?.name ?? '');
+    _calC.text = widget.existing?.calories100g?.toString() ?? '';
+    _protC.text = widget.existing?.proteins100g?.toString() ?? '';
+    _fatC.text = widget.existing?.fats100g?.toString() ?? '';
+    _carbC.text = widget.existing?.carbs100g?.toString() ?? '';
+    _sugC.text = widget.existing?.sugar100g?.toString() ?? '';
+  }
+  
   @override
   void dispose() {
     _nameC.dispose();
@@ -569,7 +678,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: const Text('Добавить продукт вручную'),
+        title: Text(widget.existing != null ? 'Редактировать продукт' : 'Добавить продукт вручную'),
         content: Form(
           key: _formKey,
           child: SingleChildScrollView(
@@ -629,7 +738,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
                 });
               }
             },
-            child: const Text('Сохранить'),
+            child: Text(widget.existing != null ? 'Сохранить' : 'Создать'),
           ),
         ],
       );

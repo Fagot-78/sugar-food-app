@@ -25,7 +25,7 @@ class DatabaseHelper {
     final path = join(dbPath, _dbName);
     return openDatabase(
       path,
-      version: 6,
+      version: 7,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -36,6 +36,7 @@ class DatabaseHelper {
     await _createFoodTables(db);
     await _createMealTables(db);
     await _createManualProductTable(db);
+    await _createProductUsageTable(db);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -46,16 +47,18 @@ class DatabaseHelper {
       try { await db.execute('ALTER TABLE sugar_records ADD COLUMN synced INTEGER DEFAULT 0'); } catch (_) {}
       try { await db.execute('ALTER TABLE food_entries ADD COLUMN synced INTEGER DEFAULT 0'); } catch (_) {}
     }
-    // Миграция 5 -> 6: пересоздаём таблицу сахара под новую схему модели.
-    // Старые записи сахара отсутствуют (вставка падала из-за рассинхрона схемы),
-    // поэтому DROP+CREATE безопасен.
     if (oldVersion < 6) {
       await db.execute('DROP TABLE IF EXISTS sugar_records');
       await _createSugarTable(db);
     }
+    // Миграция 6 → 7: добавляем product_usage и поля в manual_products
+    if (oldVersion < 7) {
+      await _createProductUsageTable(db);
+      try { await db.execute('ALTER TABLE manual_products ADD COLUMN last_used_at TEXT'); } catch (_) {}
+      try { await db.execute('ALTER TABLE manual_products ADD COLUMN use_count INTEGER DEFAULT 0'); } catch (_) {}
+    }
   }
 
-  // Схема ТОЧНО соответствует SugarRecord.toMap()/fromMap()
   Future<void> _createSugarTable(Database db) async {
     await db.execute(
         'CREATE TABLE IF NOT EXISTS sugar_records ('
@@ -84,10 +87,69 @@ class DatabaseHelper {
 
   Future<void> _createManualProductTable(Database db) async {
     await db.execute(
-        'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
+        'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, last_used_at TEXT, use_count INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
-  // ---- Manual products ----
+  Future<void> _createProductUsageTable(Database db) async {
+    await db.execute(
+        'CREATE TABLE IF NOT EXISTS product_usage ('
+        'product_name TEXT PRIMARY KEY, '
+        'use_count INTEGER DEFAULT 1, '
+        'last_used_at TEXT NOT NULL)');
+  }
+
+  // ---- Product Usage (отслеживание частоты использования) ----
+
+  Future<void> recordProductUsage(String productName) async {
+    final db = await database;
+    final now = DateTime.now().toIso8601String();
+    
+    final existing = await db.query('product_usage',
+        where: 'product_name = ?', whereArgs: [productName]);
+    
+    if (existing.isEmpty) {
+      await db.insert('product_usage', {
+        'product_name': productName,
+        'use_count': 1,
+        'last_used_at': now,
+      });
+    } else {
+      await db.update('product_usage', {
+        'use_count': (existing.first['use_count'] as int) + 1,
+        'last_used_at': now,
+      }, where: 'product_name = ?', whereArgs: [productName]);
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> getRecentProducts({int limit = 10}) async {
+    final db = await database;
+    return db.query('product_usage',
+        orderBy: 'last_used_at DESC', limit: limit);
+  }
+
+  Future<List<Map<String, dynamic>>> getPopularProducts({int limit = 10}) async {
+    final db = await database;
+    return db.query('product_usage',
+        orderBy: 'use_count DESC', limit: limit);
+  }
+
+  // ---- Manual Products ----
+
+  Future<List<FoodProduct>> getAllManualProducts() async {
+    final db = await database;
+    final results = await db.query('manual_products',
+        orderBy: 'name ASC');
+    return results.map((m) => FoodProduct(
+      id: m['id'] as int?,
+      name: m['name'] as String,
+      calories100g: (m['kcal'] as num?)?.toDouble(),
+      proteins100g: (m['proteins'] as num?)?.toDouble(),
+      fats100g: (m['fats'] as num?)?.toDouble(),
+      carbs100g: (m['carbs'] as num?)?.toDouble(),
+      sugar100g: (m['sugars'] as num?)?.toDouble(),
+      isManual: true,
+    )).toList();
+  }
 
   Future<int> insertManualProduct(FoodProduct product) async {
     final db = await database;
@@ -101,11 +163,37 @@ class DatabaseHelper {
     });
   }
 
+  Future<int> updateManualProduct(FoodProduct product, int id) async {
+    final db = await database;
+    return db.update('manual_products', {
+      'name': product.name,
+      'kcal': (product.calories100g ?? 0),
+      'proteins': (product.proteins100g ?? 0),
+      'fats': (product.fats100g ?? 0),
+      'carbs': (product.carbs100g ?? 0),
+      'sugars': (product.sugar100g ?? 0),
+    }, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<int> deleteManualProduct(int id) async {
+    final db = await database;
+    return db.delete('manual_products', where: 'id = ?', whereArgs: [id]);
+  }
+
   Future<List<FoodProduct>> searchManualProducts(String query) async {
     final db = await database;
     final results = await db.query('manual_products',
         where: 'name LIKE ?', whereArgs: ['%$query%'], limit: 20);
-    return results.map((m) => FoodProduct.fromJson(m)).toList();
+    return results.map((m) => FoodProduct(
+      id: m['id'] as int?,
+      name: m['name'] as String,
+      calories100g: (m['kcal'] as num?)?.toDouble(),
+      proteins100g: (m['proteins'] as num?)?.toDouble(),
+      fats100g: (m['fats'] as num?)?.toDouble(),
+      carbs100g: (m['carbs'] as num?)?.toDouble(),
+      sugar100g: (m['sugars'] as num?)?.toDouble(),
+      isManual: true,
+    )).toList();
   }
 
   // ---- Meal methods ----

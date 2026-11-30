@@ -322,6 +322,10 @@ class _AddMealScreenState extends State<AddMealScreen> {
         items: List<MealProductItem>.from(_items),
       );
       await _db.insertMealEntry(entry);
+      // Записываем использование каждого продукта
+      for (final item in _items) {
+        await _db.recordProductUsage(item.productName);
+      }
 
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

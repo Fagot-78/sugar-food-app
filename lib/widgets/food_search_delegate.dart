@@ -6,7 +6,13 @@ import '../database/database_helper.dart';
 
 class SearchResult {
   final List<FoodProduct> products;
-  SearchResult({required this.products});
+  final List<FoodProduct> recentProducts;
+  final List<FoodProduct> popularProducts;
+  SearchResult({
+    required this.products,
+    this.recentProducts = const [],
+    this.popularProducts = const [],
+  });
 }
 
 class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
@@ -14,10 +20,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   final DatabaseHelper _db = DatabaseHelper.instance;
   Timer? _debounce;
   String _debouncedQuery = '';
-
-  // Ключевой фикс: фьючер поиска живёт в notifier.
-  // Его изменение перестраивает _buildSearchView сам,
-  // без showSuggestions/showResults и без закрытия клавиатуры.
   final ValueNotifier<Future<SearchResult>?> _searchNotifier =
       ValueNotifier<Future<SearchResult>?>(null);
 
@@ -42,7 +44,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   @override
   Widget buildResults(BuildContext context) {
-    // Enter: запускаем поиск сразу, минуя debounce.
     if (query.isNotEmpty) {
       _debounce?.cancel();
       _debouncedQuery = query;
@@ -55,27 +56,40 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   Widget buildSuggestions(BuildContext context) {
     if (query.isEmpty) {
       _debouncedQuery = '';
-      _searchNotifier.value = null;
-      return _emptyState(context);
+      _searchNotifier.value = _loadRecentAndPopular();
+      return _buildSearchView(context);
     }
 
     _debounce?.cancel();
     final currentQuery = query;
 
-    if (_searchNotifier.value == null) {
-      // Первый запрос в этой сессии — ищем сразу, без задержки.
+    if (_debouncedQuery != currentQuery) {
       _debouncedQuery = currentQuery;
       _searchNotifier.value = _searchProducts(currentQuery);
-    } else {
-      _debounce = Timer(const Duration(milliseconds: 400), () {
-        if (_debouncedQuery != currentQuery) {
-          _debouncedQuery = currentQuery;
-          _searchNotifier.value = _searchProducts(currentQuery);
-        }
-      });
     }
 
     return _buildSearchView(context);
+  }
+
+  Future<SearchResult> _loadRecentAndPopular() async {
+    final recent = await _db.getRecentProducts(limit: 10);
+    final popular = await _db.getPopularProducts(limit: 10);
+
+    final recentProducts = recent.map((m) => FoodProduct(
+      name: m['product_name'] as String,
+      isManual: false,
+    )).toList();
+
+    final popularProducts = popular.map((m) => FoodProduct(
+      name: m['product_name'] as String,
+      isManual: false,
+    )).toList();
+
+    return SearchResult(
+      products: [],
+      recentProducts: recentProducts,
+      popularProducts: popularProducts,
+    );
   }
 
   Future<SearchResult> _searchProducts(String query) async {
@@ -93,17 +107,7 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     // 2. Ручные продукты из приложения
     try {
       final manualProducts = await _db.searchManualProducts(query);
-      for (final m in manualProducts) {
-        allProducts.add(FoodProduct(
-          name: m.name,
-          calories100g: m.calories100g,
-          proteins100g: m.proteins100g,
-          fats100g: m.fats100g,
-          carbs100g: m.carbs100g,
-          sugar100g: m.sugar100g,
-          isManual: true,
-        ));
-      }
+      allProducts.addAll(manualProducts);
     } catch (_) {}
 
     return SearchResult(products: allProducts);
@@ -114,7 +118,7 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       valueListenable: _searchNotifier,
       builder: (context, future, _) {
         if (future == null) {
-          return _emptyState(context);
+          return const Center(child: CircularProgressIndicator());
         }
         return FutureBuilder<SearchResult>(
           future: future,
@@ -123,13 +127,78 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
               return const Center(child: CircularProgressIndicator());
             }
             final result = snapshot.data;
-            if (result == null || result.products.isEmpty) {
+            if (result == null) {
               return _buildEmptyView(context);
             }
-            return _buildResultsList(result.products);
+            
+            // Если есть результаты поиска — показываем только их
+            if (result.products.isNotEmpty) {
+              return _buildResultsList(result.products);
+            }
+            
+            // Если запрос пустой — показываем recent/popular
+            if (_debouncedQuery.isEmpty) {
+              return _buildRecentAndPopular(context, result);
+            }
+            
+            // Если запрос есть, но ничего не найдено
+            return _buildEmptyView(context);
           },
         );
       },
+    );
+  }
+
+  Widget _buildRecentAndPopular(BuildContext context, SearchResult result) {
+    final recent = result.recentProducts;
+    final popular = result.popularProducts;
+    
+    // Объединяем без дубликатов (по имени)
+    final seen = <String>{};
+    final combined = <FoodProduct>[];
+    
+    for (final p in recent) {
+      if (!seen.contains(p.name)) {
+        seen.add(p.name);
+        combined.add(p);
+      }
+    }
+    for (final p in popular) {
+      if (!seen.contains(p.name)) {
+        seen.add(p.name);
+        combined.add(p);
+      }
+    }
+
+    if (combined.isEmpty) {
+      return _buildEmptyView(context);
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        if (recent.isNotEmpty) ...[
+          Text('Последние', style: Theme.of(context).textTheme.titleSmall),
+          const SizedBox(height: 8),
+          ...recent.take(10).map((p) => _buildProductTile(context, p)),
+          const SizedBox(height: 16),
+        ],
+        if (popular.isNotEmpty) ...[
+          Text('Популярные', style: Theme.of(context).textTheme.titleSmall),
+          const SizedBox(height: 8),
+          ...popular.take(10).map((p) => _buildProductTile(context, p)),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildProductTile(BuildContext context, FoodProduct product) {
+    return ListTile(
+      title: Text(product.name),
+      subtitle: product.isManual
+          ? Text('Ручной', style: TextStyle(color: Colors.deepPurple.shade400, fontSize: 12))
+          : null,
+      onTap: () => close(context, product),
     );
   }
 
@@ -141,16 +210,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
         const Text('Продукты не найдены локально'),
         const SizedBox(height: 8),
         const Text('Попробуйте другой запрос', style: TextStyle(color: Colors.grey)),
-      ]),
-    );
-  }
-
-  Widget _emptyState(BuildContext context) {
-    return Center(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        const Icon(Icons.restaurant, size: 64, color: Colors.grey),
-        const SizedBox(height: 16),
-        const Text('Найдите продукт по названию'),
       ]),
     );
   }
