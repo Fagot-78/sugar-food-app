@@ -14,8 +14,12 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   final DatabaseHelper _db = DatabaseHelper.instance;
   Timer? _debounce;
   String _debouncedQuery = '';
-  Future<SearchResult>? _searchFuture;
-  String _lastError = '';
+
+  // Ключевой фикс: фьючер поиска живёт в notifier.
+  // Его изменение перестраивает _buildSearchView сам,
+  // без showSuggestions/showResults и без закрытия клавиатуры.
+  final ValueNotifier<Future<SearchResult>?> _searchNotifier =
+      ValueNotifier<Future<SearchResult>?>(null);
 
   @override
   String get searchFieldLabel => 'Поиск продуктов...';
@@ -38,11 +42,11 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   @override
   Widget buildResults(BuildContext context) {
-    // Enter нажат: выполняем поиск СРАЗУ, без debounce, и показываем
-    // тот же вид, что и при наборе текста. Никаких showSuggestions.
-    if (query.isNotEmpty && _debouncedQuery != query) {
+    // Enter: запускаем поиск сразу, минуя debounce.
+    if (query.isNotEmpty) {
+      _debounce?.cancel();
       _debouncedQuery = query;
-      _searchFuture = _searchProducts(query);
+      _searchNotifier.value = _searchProducts(query);
     }
     return _buildSearchView(context);
   }
@@ -51,29 +55,24 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   Widget buildSuggestions(BuildContext context) {
     if (query.isEmpty) {
       _debouncedQuery = '';
+      _searchNotifier.value = null;
       return _emptyState(context);
     }
 
     _debounce?.cancel();
     final currentQuery = query;
-    _debounce = Timer(const Duration(milliseconds: 400), () {
-      if (_debouncedQuery != currentQuery) {
-        _debouncedQuery = currentQuery;
-        _searchFuture = _searchProducts(currentQuery);
-        if (context is BuildContext) {
-          showResults(context);
-        }
-      }
-    });
 
-    if (_debouncedQuery != query) {
-      return const Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          CircularProgressIndicator(),
-          SizedBox(height: 16),
-          Text('Поиск...'),
-        ]),
-      );
+    if (_searchNotifier.value == null) {
+      // Первый запрос в этой сессии — ищем сразу, без задержки.
+      _debouncedQuery = currentQuery;
+      _searchNotifier.value = _searchProducts(currentQuery);
+    } else {
+      _debounce = Timer(const Duration(milliseconds: 400), () {
+        if (_debouncedQuery != currentQuery) {
+          _debouncedQuery = currentQuery;
+          _searchNotifier.value = _searchProducts(currentQuery);
+        }
+      });
     }
 
     return _buildSearchView(context);
@@ -81,20 +80,15 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
-    _lastError = '';
 
     // 1. Локальная база продуктов
     try {
       final available = await _localService.isDbAvailable();
-      if (!available) {
-        _lastError = 'База не установлена. Загрузите её в Настройках.';
-      } else {
+      if (available) {
         final products = await _localService.searchProducts(query);
         allProducts.addAll(products);
       }
-    } catch (e) {
-      _lastError = 'Локальная база: $e';
-    }
+    } catch (_) {}
 
     // 2. Ручные продукты из приложения
     try {
@@ -116,39 +110,38 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   }
 
   Widget _buildSearchView(BuildContext context) {
-    return FutureBuilder<SearchResult>(
-      future: _searchFuture,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
+    return ValueListenableBuilder<Future<SearchResult>?>(
+      valueListenable: _searchNotifier,
+      builder: (context, future, _) {
+        if (future == null) {
+          return _emptyState(context);
         }
-        final result = snapshot.data;
-        if (result == null || result.products.isEmpty) {
-          return _buildEmptyView(context);
-        }
-        return _buildResultsList(result.products);
+        return FutureBuilder<SearchResult>(
+          future: future,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final result = snapshot.data;
+            if (result == null || result.products.isEmpty) {
+              return _buildEmptyView(context);
+            }
+            return _buildResultsList(result.products);
+          },
+        );
       },
     );
   }
 
   Widget _buildEmptyView(BuildContext context) {
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.search_off, size: 64, color: Colors.grey),
-          const SizedBox(height: 16),
-          const Text('Продукты не найдены локально'),
-          if (_lastError.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Text(
-              _lastError,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.red, fontSize: 12),
-            ),
-          ],
-        ]),
-      ),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const Icon(Icons.search_off, size: 64, color: Colors.grey),
+        const SizedBox(height: 16),
+        const Text('Продукты не найдены локально'),
+        const SizedBox(height: 8),
+        const Text('Попробуйте другой запрос', style: TextStyle(color: Colors.grey)),
+      ]),
     );
   }
 

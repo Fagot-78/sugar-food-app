@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../models/sugar_record.dart';
@@ -34,7 +33,7 @@ class DatabaseHelper {
 
   Future<void> _onCreate(Database db, int version) async {
     await db.execute(
-        'CREATE TABLE IF NOT EXISTS sugar_records (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, timestamp TEXT NOT NULL, sugar_level REAL, description TEXT, synced INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime("now")))');
+        'CREATE TABLE IF NOT EXISTS sugar_records (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, timestamp TEXT NOT NULL, sugar_level REAL, description TEXT, synced INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
     await _createFoodTables(db);
     await _createMealTables(db);
     await _createManualProductTable(db);
@@ -52,19 +51,19 @@ class DatabaseHelper {
 
   Future<void> _createFoodTables(Database db) async {
     await db.execute(
-        'CREATE TABLE IF NOT EXISTS sugar_diary_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, meal_type TEXT NOT NULL DEFAULT "snack", time TEXT, product_name TEXT NOT NULL, weight_g REAL, entry_data TEXT, created_at TEXT DEFAULT (datetime("now")))');
+        'CREATE TABLE IF NOT EXISTS sugar_diary_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, meal_type TEXT NOT NULL DEFAULT "snack", time TEXT, product_name TEXT NOT NULL, weight_g REAL, entry_data TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
   Future<void> _createMealTables(Database db) async {
     await db.execute(
-        'CREATE TABLE IF NOT EXISTS meal_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, meal_type TEXT NOT NULL, created_at TEXT DEFAULT (datetime("now")))');
+        'CREATE TABLE IF NOT EXISTS meal_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, meal_type TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
     await db.execute(
         'CREATE TABLE IF NOT EXISTS meal_products (id INTEGER PRIMARY KEY AUTOINCREMENT, meal_id INTEGER NOT NULL, product_name TEXT NOT NULL, weight_g REAL NOT NULL, kcal REAL, proteins REAL, fats REAL, carbs REAL, sugars REAL, FOREIGN KEY (meal_id) REFERENCES meal_entries(id) ON DELETE CASCADE)');
   }
 
   Future<void> _createManualProductTable(Database db) async {
     await db.execute(
-        'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, created_at TEXT DEFAULT (datetime("now")))');
+        'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
   // ---- Manual products ----
@@ -95,7 +94,6 @@ class DatabaseHelper {
     final id = await db.insert('meal_entries', {
       'date': entry.dateTime.toIso8601String(),
       'meal_type': entry.mealType,
-      'created_at': DateTime.now().toIso8601String(),
     });
     for (final product in entry.items) {
       await db.insert('meal_products', {
@@ -115,7 +113,7 @@ class DatabaseHelper {
   Future<List<MealEntry>> getMealsByDate(String date) async {
     final db = await database;
     final meals = await db.query('meal_entries',
-        where: 'date = ?', whereArgs: [date]);
+        where: 'date LIKE ?', whereArgs: ['$date%']);
     final result = <MealEntry>[];
     for (final meal in meals) {
       final products = await db.query('meal_products',
@@ -142,6 +140,32 @@ class DatabaseHelper {
     final formatted =
         '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
     return getMealsByDate(formatted);
+  }
+
+  Future<List<MealEntry>> getAllMealEntries() async {
+    final db = await database;
+    final meals = await db.query('meal_entries',
+        orderBy: 'date DESC');
+    final result = <MealEntry>[];
+    for (final meal in meals) {
+      final products = await db.query('meal_products',
+          where: 'meal_id = ?', whereArgs: [meal['id']]);
+      result.add(MealEntry(
+        id: meal['id'] as int?,
+        dateTime: DateTime.parse(meal['date'] as String),
+        mealType: meal['meal_type'] as String,
+        items: products.map((p) => MealProductItem(
+          productName: p['product_name'] as String,
+          weightG: (p['weight_g'] as num).toDouble(),
+          calories100g: (p['kcal'] as num?)?.toDouble(),
+          proteins100g: (p['proteins'] as num?)?.toDouble(),
+          fats100g: (p['fats'] as num?)?.toDouble(),
+          carbs100g: (p['carbs'] as num?)?.toDouble(),
+          sugar100g: (p['sugars'] as num?)?.toDouble(),
+        )).toList(),
+      ));
+    }
+    return result;
   }
 
   Future<void> deleteMealEntry(int id) async {
