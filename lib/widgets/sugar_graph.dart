@@ -25,23 +25,25 @@ class SugarGraph extends StatelessWidget {
       );
     }
 
-    // Сортируем хронологически: старые слева, новые справа
+    // Сортируем хронологически
     final sorted = [...records]..sort((a, b) => a.dateTime.compareTo(b.dateTime));
+    
+    // X = временная метка в миллисекундах от первой записи
     final first = sorted.first.dateTime;
     final last = sorted.last.dateTime;
+    final spanMs = last.difference(first).inMilliseconds;
+    final spanDays = spanMs / (1000 * 60 * 60 * 24);
+    
+    // Если все записи в один день, растягиваем на 1 день для отображения
+    final maxDays = spanDays <= 0 ? 1.0 : spanDays;
 
-    // Ось X в днях от первой записи (time-based => масштабируется)
-    final spanDays = last.difference(first).inDays;
-    final maxDays = spanDays <= 0 ? 1.0 : spanDays.toDouble();
-
-    double xOf(DateTime d) =>
+    double xOf(DateTime d) => 
         d.difference(first).inMilliseconds / (1000 * 60 * 60 * 24);
 
-    final spots = sorted
-        .map((r) => FlSpot(xOf(r.dateTime), r.value))
-        .toList();
+    // Каждая запись = отдельная точка
+    final spots = sorted.map((r) => FlSpot(xOf(r.dateTime), r.value)).toList();
 
-    // Авто-масштаб по Y с запасом
+    // Авто-масштаб Y
     final values = sorted.map((r) => r.value).toList();
     final vMin = values.reduce((a, b) => a < b ? a : b);
     final vMax = values.reduce((a, b) => a > b ? a : b);
@@ -49,8 +51,8 @@ class SugarGraph extends StatelessWidget {
     final minY = minRange ?? (vMin - pad).floorToDouble();
     final maxY = maxRange ?? (vMax + pad).ceilToDouble();
 
-    // Интервал подписей оси X: ~6 делений, минимум 1 день
-    final xInterval = (maxDays / 6).ceilToDouble().clamp(1.0, double.infinity);
+    // Интервал подписей оси X
+    final xInterval = maxDays / 6;
 
     final theme = Theme.of(context);
 
@@ -85,7 +87,7 @@ class SugarGraph extends StatelessWidget {
                     reservedSize: 30,
                     interval: xInterval,
                     getTitlesWidget: (value, meta) {
-                      final date = first.add(Duration(days: value.round()));
+                      final date = first.add(Duration(milliseconds: (value * 1000 * 60 * 60 * 24).toInt()));
                       return Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text(
@@ -107,35 +109,36 @@ class SugarGraph extends StatelessWidget {
               lineBarsData: [
                 LineChartBarData(
                   spots: spots,
-                  isCurved: true,
+                  isCurved: false, // Прямые линии между точками (не сглаживать)
                   color: theme.colorScheme.primary,
                   barWidth: 2,
                   isStrokeCapRound: true,
                   dotData: FlDotData(
-                    show: sorted.length < 30,
-                    getDotPainter: (spot, percent, barData, index) =>
-                        FlDotCirclePainter(
-                      radius: 3,
-                      color: theme.colorScheme.primary,
-                      strokeWidth: 1,
-                      strokeColor: theme.colorScheme.surface,
-                    ),
+                    show: true, // Показываем все точки
+                    getDotPainter: (spot, percent, barData, index) {
+                      final record = sorted[index];
+                      final isNormal = record.value >= 4.0 && record.value <= 7.0;
+                      return FlDotCirclePainter(
+                        radius: 4,
+                        color: isNormal ? Colors.green : Colors.red,
+                        strokeWidth: 1,
+                        strokeColor: Colors.white,
+                      );
+                    },
                   ),
-                  belowBarData: BarAreaData(
-                    show: true,
-                    color: theme.colorScheme.primary.withOpacity(0.1),
-                  ),
+                  belowBarData: BarAreaData(show: false),
                 ),
               ],
               lineTouchData: LineTouchData(
                 touchTooltipData: LineTouchTooltipData(
                   getTooltipItems: (touchedSpots) => touchedSpots.map((spot) {
-                    final r = sorted[spot.spotIndex];
-                    final time =
-                        '${r.dateTime.hour}:${r.dateTime.minute.toString().padLeft(2, '0')}';
+                    final record = sorted[spot.spotIndex];
+                    final time = '${record.dateTime.hour}:${record.dateTime.minute.toString().padLeft(2, '0')}';
+                    final context = _contextLabel(record.context);
                     return LineTooltipItem(
-                      '${r.value.toStringAsFixed(1)} ${r.unit}\n'
-                      '${r.dateTime.day}.${r.dateTime.month} $time',
+                      '${record.value.toStringAsFixed(1)} ${record.unit}\n'
+                      '${record.dateTime.day}.${record.dateTime.month} $time\n'
+                      '$context',
                       const TextStyle(color: Colors.white, fontSize: 12),
                     );
                   }).toList(),
@@ -146,5 +149,20 @@ class SugarGraph extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  String _contextLabel(String context) {
+    switch (context) {
+      case 'fasting':
+        return 'Натощак';
+      case 'before_meal':
+        return 'До еды';
+      case 'after_meal':
+        return 'После еды';
+      case 'bedtime':
+        return 'Перед сном';
+      default:
+        return context;
+    }
   }
 }

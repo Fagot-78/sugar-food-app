@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import '../database/database_helper.dart';
 import '../services/local_food_service.dart';
 import '../config.dart';
+import 'diagnostics_screen.dart';
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
 
@@ -50,7 +52,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Загрузить базу продуктов?'),
         content: const Text(
-          'Будет скачан файл ~200 МБ с локального сервера '
+          'Будет скачан файл ~258 МБ с локального сервера '
           '${AppConfig.serverBaseUrl}. Убедитесь, что вы подключены к той же сети.',
         ),
         actions: [
@@ -132,10 +134,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              'От',
-                              style: theme.textTheme.bodySmall,
-                            ),
+                            Text('От', style: theme.textTheme.bodySmall),
                             Text(
                               '${_minSugar.toStringAsFixed(1)} $_sugarUnit',
                               style: theme.textTheme.titleLarge,
@@ -147,10 +146,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text(
-                              'До',
-                              style: theme.textTheme.bodySmall,
-                            ),
+                            Text('До', style: theme.textTheme.bodySmall),
                             Text(
                               '${_maxSugar.toStringAsFixed(1)} $_sugarUnit',
                               style: theme.textTheme.titleLarge,
@@ -253,7 +249,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: const Text('Загрузить базу продуктов'),
                   subtitle: _dbAvailable
                       ? Text('Установлена: $_dbSizeMb МБ')
-                      : const Text('Скачать с локального сервера (${AppConfig.serverBaseUrl})'),
+                      : const Text('Скачать с локального сервера'),
                   trailing: _isDownloading
                       ? SizedBox(
                           width: 24,
@@ -265,6 +261,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         )
                       : const Icon(Icons.chevron_right),
                   onTap: _isDownloading ? null : _downloadDatabase,
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.bug_report),
+                  title: const Text('Диагностика'),
+                  subtitle: const Text('Проверить состояние базы данных'),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const DiagnosticsScreen()),
+                  ),
                 ),
                 const Divider(height: 1),
                 ListTile(

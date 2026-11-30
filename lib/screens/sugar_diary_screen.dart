@@ -15,7 +15,7 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
   List<SugarRecord> _allRecords = [];
   DateTimeRange _range = DateTimeRange(
-    start: DateTime.now().subtract(const Duration(days: 30)),
+    start: DateTime.now().subtract(const Duration(days: 7)),
     end: DateTime.now(),
   );
   bool _isLoading = true;

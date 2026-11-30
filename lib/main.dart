@@ -1,12 +1,11 @@
 import 'package:flutter/material.dart';
-import 'screens/splash_screen.dart';
 import 'screens/sugar_diary_screen.dart';
 import 'screens/food_screen.dart';
 import 'screens/summary_screen.dart';
 import 'screens/settings_screen.dart';
 import 'services/sync_service.dart';
-import 'database/database_helper.dart';
 import 'config.dart';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const SugarFoodApp());
@@ -44,11 +43,7 @@ class _SugarFoodAppState extends State<SugarFoodApp> {
         useMaterial3: true,
         brightness: Brightness.dark,
       ),
-      initialRoute: '/',
-      routes: {
-        '/': (context) => const SplashScreen(),
-        '/home': (context) => const MainTabsScreen(),
-      },
+      home: const MainTabsScreen(),
     );
   }
 }
@@ -61,22 +56,34 @@ class MainTabsScreen extends StatefulWidget {
 }
 
 class _MainTabsScreenState extends State<MainTabsScreen> {
-  int _selectedIndex = 2; // Default to summary
+  int _selectedIndex = 0; // По умолчанию вкладка "Сахар"
   SyncService? _syncService;
 
   @override
   void initState() {
     super.initState();
-    _initSync();
+    // Запускаем синхронизацию в фоне, не блокируя UI
+    _initSyncAsync();
   }
 
-  Future<void> _initSync() async {
-    final syncService = SyncService(
-      baseUrl: AppConfig.serverBaseUrl,
-      token: AppConfig.syncToken,
-    );
-    await syncService.startPeriodicSync();
-    _syncService = syncService;
+  void _initSyncAsync() {
+    // Не используем await — запускаем в фоне
+    Future(() async {
+      try {
+        final syncService = SyncService(
+          baseUrl: AppConfig.serverBaseUrl,
+          token: AppConfig.syncToken,
+        );
+        await syncService.startPeriodicSync();
+        if (mounted) {
+          setState(() {
+            _syncService = syncService;
+          });
+        }
+      } catch (e) {
+        print('Ошибка инициализации синхронизации: $e');
+      }
+    });
   }
 
   @override
