@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:sqflite/sqflite.dart';
 import '../models/food_product.dart';
 import '../models/food_entry.dart';
 import '../models/meal_entry.dart';
@@ -176,8 +175,7 @@ class _FoodScreenState extends State<FoodScreen> {
                 ),
                 if (_mealsOn(today).isNotEmpty ||
                     _entriesOn(today).isNotEmpty)
-                  _buildDailyTotal(
-                      theme, _mealsOn(today), _entriesOn(today)),
+                  _buildDailyTotal(theme, _mealsOn(today), _entriesOn(today)),
               ],
             ),
     );
@@ -200,7 +198,6 @@ class _FoodScreenState extends State<FoodScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Строка 1: время + тип
               Row(
                 children: [
                   Container(
@@ -224,10 +221,10 @@ class _FoodScreenState extends State<FoodScreen> {
                 ],
               ),
               const SizedBox(height: 6),
-              // Список продуктов (ограничен по высоте)
               if (products.isEmpty)
                 Text('Нет продуктов',
-                    style: TextStyle(color: Colors.grey.shade600, fontSize: 13))
+                    style:
+                        TextStyle(color: Colors.grey.shade600, fontSize: 13))
               else
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -253,17 +250,16 @@ class _FoodScreenState extends State<FoodScreen> {
                   ],
                 ),
               const SizedBox(height: 8),
-              // Строка 2: КБЖУ
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: [
                   _nutCol('Ккал', meal.totalCalories.toStringAsFixed(0),
                       Colors.orange),
-                  _nutCol('Белки', meal.totalProteins.toStringAsFixed(1),
+                  _nutCol('Б', meal.totalProteins.toStringAsFixed(1),
                       Colors.red),
-                  _nutCol('Жиры', meal.totalFats.toStringAsFixed(1),
+                  _nutCol('Ж', meal.totalFats.toStringAsFixed(1),
                       Colors.blue),
-                  _nutCol('Углеводы', meal.totalCarbs.toStringAsFixed(1),
+                  _nutCol('Угл.', meal.totalCarbs.toStringAsFixed(1),
                       Colors.brown),
                 ],
               ),
@@ -291,6 +287,7 @@ class _FoodScreenState extends State<FoodScreen> {
     );
   }
 
+  // Компактная однострочная панель итогов: не залезает под FAB
   Widget _buildDailyTotal(
       ThemeData theme, List<MealEntry> meals, List<FoodEntry> entries) {
     final cal = meals.fold(0.0, (s, m) => s + m.totalCalories) +
@@ -301,25 +298,44 @@ class _FoodScreenState extends State<FoodScreen> {
         entries.fold(0.0, (s, e) => s + e.fats);
     final carb = meals.fold(0.0, (s, m) => s + m.totalCarbs) +
         entries.fold(0.0, (s, e) => s + e.carbs);
+
     return Container(
-      padding: const EdgeInsets.all(12),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(16, 10, 84, 10), // right 84 => под FAB
       decoration: BoxDecoration(
         color: Colors.green.shade50,
         border: Border(top: BorderSide(color: Colors.grey.shade300)),
       ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceAround,
-        children: [
-          _nutCol('Ккал', cal.toStringAsFixed(0), Colors.orange, bold: true),
-          _nutCol('Белки', prot.toStringAsFixed(1), Colors.red, bold: true),
-          _nutCol('Жиры', fat.toStringAsFixed(1), Colors.blue, bold: true),
-          _nutCol('Углеводы', carb.toStringAsFixed(1), Colors.brown, bold: true),
-        ],
+      child: DefaultTextStyle(
+        style: const TextStyle(fontSize: 13),
+        child: Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 12,
+          runSpacing: 4,
+          children: [
+            _totalChip('Ккал', cal.toStringAsFixed(0), Colors.orange),
+            _totalChip('Б', prot.toStringAsFixed(1), Colors.red),
+            _totalChip('Ж', fat.toStringAsFixed(1), Colors.blue),
+            _totalChip('Угл.', carb.toStringAsFixed(1), Colors.brown),
+          ],
+        ),
       ),
     );
   }
 
-  Widget _nutCol(String label, String value, Color color, {bool bold = false}) {
+  Widget _totalChip(String label, String value, Color color) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text('$label ', style: TextStyle(color: Colors.grey.shade600)),
+        Text(value,
+            style: TextStyle(
+                fontWeight: FontWeight.bold, color: color)),
+      ],
+    );
+  }
+
+  Widget _nutCol(String label, String value, Color color) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -327,8 +343,8 @@ class _FoodScreenState extends State<FoodScreen> {
         const SizedBox(height: 2),
         Text(value,
             style: TextStyle(
-              fontSize: bold ? 18 : 16,
-              fontWeight: bold ? FontWeight.bold : FontWeight.normal,
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
               color: color,
             )),
       ],

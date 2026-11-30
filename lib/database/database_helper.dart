@@ -25,15 +25,14 @@ class DatabaseHelper {
     final path = join(dbPath, _dbName);
     return openDatabase(
       path,
-      version: 5,
+      version: 6,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
   }
 
   Future<void> _onCreate(Database db, int version) async {
-    await db.execute(
-        'CREATE TABLE IF NOT EXISTS sugar_records (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, timestamp TEXT NOT NULL, sugar_level REAL, description TEXT, synced INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
+    await _createSugarTable(db);
     await _createFoodTables(db);
     await _createMealTables(db);
     await _createManualProductTable(db);
@@ -47,6 +46,28 @@ class DatabaseHelper {
       try { await db.execute('ALTER TABLE sugar_records ADD COLUMN synced INTEGER DEFAULT 0'); } catch (_) {}
       try { await db.execute('ALTER TABLE food_entries ADD COLUMN synced INTEGER DEFAULT 0'); } catch (_) {}
     }
+    // Миграция 5 -> 6: пересоздаём таблицу сахара под новую схему модели.
+    // Старые записи сахара отсутствуют (вставка падала из-за рассинхрона схемы),
+    // поэтому DROP+CREATE безопасен.
+    if (oldVersion < 6) {
+      await db.execute('DROP TABLE IF EXISTS sugar_records');
+      await _createSugarTable(db);
+    }
+  }
+
+  // Схема ТОЧНО соответствует SugarRecord.toMap()/fromMap()
+  Future<void> _createSugarTable(Database db) async {
+    await db.execute(
+        'CREATE TABLE IF NOT EXISTS sugar_records ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+        'date_time TEXT NOT NULL, '
+        'value REAL NOT NULL, '
+        'unit TEXT NOT NULL DEFAULT "mmol/L", '
+        'context TEXT NOT NULL DEFAULT "fasting", '
+        'note TEXT, '
+        'updated_at TEXT, '
+        'synced INTEGER DEFAULT 0, '
+        'created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
   Future<void> _createFoodTables(Database db) async {
@@ -144,8 +165,7 @@ class DatabaseHelper {
 
   Future<List<MealEntry>> getAllMealEntries() async {
     final db = await database;
-    final meals = await db.query('meal_entries',
-        orderBy: 'date DESC');
+    final meals = await db.query('meal_entries', orderBy: 'date DESC');
     final result = <MealEntry>[];
     for (final meal in meals) {
       final products = await db.query('meal_products',
@@ -186,9 +206,9 @@ class DatabaseHelper {
     List<Map<String, dynamic>> maps;
     if (date != null) {
       maps = await db.query('sugar_records',
-          where: 'date = ?', whereArgs: [date], orderBy: 'timestamp ASC');
+          where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
     } else {
-      maps = await db.query('sugar_records', orderBy: 'timestamp DESC');
+      maps = await db.query('sugar_records', orderBy: 'date_time DESC');
     }
     return maps.map((m) => SugarRecord.fromMap(m)).toList();
   }
@@ -207,7 +227,7 @@ class DatabaseHelper {
   Future<SugarRecord?> getLastSugarRecord() async {
     final db = await database;
     final maps = await db.query('sugar_records',
-        orderBy: 'id DESC', limit: 1);
+        orderBy: 'date_time DESC', limit: 1);
     if (maps.isEmpty) return null;
     return SugarRecord.fromMap(maps.first);
   }

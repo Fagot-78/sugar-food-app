@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:fl_chart/fl_chart.dart';
+import 'package:intl/intl.dart';
 import '../database/database_helper.dart';
 import '../models/sugar_record.dart';
+import '../models/meal_entry.dart';
+import '../widgets/sugar_graph.dart';
 
 class SummaryScreen extends StatefulWidget {
   const SummaryScreen({super.key});
@@ -11,14 +15,30 @@ class SummaryScreen extends StatefulWidget {
 
 class _SummaryScreenState extends State<SummaryScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
-  List<SugarRecord> _records = [];
-  double _average = 0;
-  double _min = 0;
-  double _max = 0;
-  int _aboveTarget = 0;
-  int _belowTarget = 0;
-  int _targetDays = 0;
+  DateTimeRange _range = DateTimeRange(
+    start: DateTime.now().subtract(const Duration(days: 30)),
+    end: DateTime.now(),
+  );
   bool _isLoading = true;
+
+  List<SugarRecord> _sugarRecords = [];
+  double _avgSugar = 0;
+  double _minSugar = 0;
+  double _maxSugar = 0;
+  int _sugarInNormal = 0;
+  int _sugarTotal = 0;
+
+  double _avgCalories = 0;
+  double _avgProteins = 0;
+  double _avgFats = 0;
+  double _avgCarbs = 0;
+  int _daysWithMeals = 0;
+  int _daysWithinCalorieGoal = 0;
+  double _calorieGoal = 2000; // TODO: брать из настроек
+
+  List<FlSpot> _calorieSpots = [];
+  List<String> _calorieLabels = [];
+  double _calorieMaxDays = 1;
 
   @override
   void initState() {
@@ -26,102 +46,396 @@ class _SummaryScreenState extends State<SummaryScreen> {
     _loadSummary();
   }
 
-  Future<void> _loadSummary() async {
-    setState(() => _isLoading = true);
-    final records = await _db.getSugarRecords();
-    final today = DateTime.now();
-    final filtered = records.where((r) {
-      final diff = today.difference(r.dateTime).inDays;
-      return diff <= 30;
-    }).toList();
-    setState(() {
-      _records = filtered;
-      _isLoading = false;
-      _calculateStats();
-    });
+  Future<void> _pickRange() async {
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 1)),
+      initialDateRange: _range,
+    );
+    if (picked != null) {
+      setState(() => _range = picked);
+      _loadSummary();
+    }
   }
 
-  void _calculateStats() {
-    if (_records.isEmpty) return;
-    final values = _records.map((r) => r.value).toList();
-    _average = values.reduce((a, b) => a + b) / values.length;
-    _min = values.reduce((a, b) => a < b ? a : b);
-    _max = values.reduce((a, b) => a > b ? a : b);
+  Future<void> _loadSummary() async {
+    setState(() => _isLoading = true);
 
-    _aboveTarget = values.where((v) => v > 10.0).length;
-    _belowTarget = values.where((v) => v < 3.5).length;
-    _targetDays = values.where((v) => v >= 3.5 && v <= 10.0).length;
+    final start = _range.start;
+    final end = _range.end;
+
+    List<SugarRecord> sugarRecords = [];
+    try {
+      final all = await _db.getSugarRecords();
+      sugarRecords = all
+          .where((r) => !r.dateTime.isBefore(start) && !r.dateTime.isAfter(end))
+          .toList();
+    } catch (e) {
+      print('[Summary] Ошибка загрузки сахара: $e');
+    }
+
+    List<MealEntry> meals = [];
+    try {
+      final all = await _db.getAllMealEntries();
+      meals = all
+          .where((m) => !m.dateTime.isBefore(start) && !m.dateTime.isAfter(end))
+          .toList();
+    } catch (e) {
+      print('[Summary] Ошибка загрузки питания: $e');
+    }
+
+    // Сахар
+    double avgSugar = 0, minSugar = 0, maxSugar = 0;
+    int sugarInNormal = 0;
+    if (sugarRecords.isNotEmpty) {
+      final values = sugarRecords.map((r) => r.value).toList();
+      avgSugar = values.reduce((a, b) => a + b) / values.length;
+      minSugar = values.reduce((a, b) => a < b ? a : b);
+      maxSugar = values.reduce((a, b) => a > b ? a : b);
+      sugarInNormal = values.where((v) => v >= 4.0 && v <= 7.0).length;
+    }
+
+    // Питание по дням
+    final mealsByDay = <String, List<MealEntry>>{};
+    for (final meal in meals) {
+      final key =
+          '${meal.dateTime.year}-${meal.dateTime.month.toString().padLeft(2, '0')}-${meal.dateTime.day.toString().padLeft(2, '0')}';
+      mealsByDay.putIfAbsent(key, () => []).add(meal);
+    }
+
+    double totalCalories = 0, totalProteins = 0, totalFats = 0, totalCarbs = 0;
+    int daysWithinGoal = 0;
+    final calorieByDay = <String, double>{};
+    for (final entry in mealsByDay.entries) {
+      final dayCalories =
+          entry.value.fold(0.0, (sum, meal) => sum + meal.totalCalories);
+      final dayProteins =
+          entry.value.fold(0.0, (sum, meal) => sum + meal.totalProteins);
+      final dayFats = entry.value.fold(0.0, (sum, meal) => sum + meal.totalFats);
+      final dayCarbs = entry.value.fold(0.0, (sum, meal) => sum + meal.totalCarbs);
+
+      calorieByDay[entry.key] = dayCalories;
+      totalCalories += dayCalories;
+      totalProteins += dayProteins;
+      totalFats += dayFats;
+      totalCarbs += dayCarbs;
+      if (dayCalories <= _calorieGoal) daysWithinGoal++;
+    }
+
+    final daysWithMeals = mealsByDay.length;
+    final avgCalories = daysWithMeals > 0 ? (totalCalories / daysWithMeals).toDouble() : 0.0;
+    final avgProteins = daysWithMeals > 0 ? (totalProteins / daysWithMeals).toDouble() : 0.0;
+    final avgFats = daysWithMeals > 0 ? (totalFats / daysWithMeals).toDouble() : 0.0;
+    final avgCarbs = daysWithMeals > 0 ? (totalCarbs / daysWithMeals).toDouble() : 0.0;
+
+    // График калорий: X = дни от начала периода (time-based)
+    final periodDays =
+        end.difference(start).inDays <= 0 ? 1.0 : end.difference(start).inDays.toDouble();
+    final sortedDays = calorieByDay.keys.toList()..sort();
+    final spots = <FlSpot>[];
+    final labels = <String>[];
+    for (final key in sortedDays) {
+      final parts = key.split('-');
+      final date = DateTime(int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
+      final x = date.difference(start).inDays.toDouble();
+      spots.add(FlSpot(x, calorieByDay[key]!));
+      labels.add('${date.day}.${date.month.toString().padLeft(2, '0')}');
+    }
+
+    if (mounted) {
+      setState(() {
+        _sugarRecords = sugarRecords;
+        _avgSugar = avgSugar;
+        _minSugar = minSugar;
+        _maxSugar = maxSugar;
+        _sugarInNormal = sugarInNormal;
+        _sugarTotal = sugarRecords.length;
+        _avgCalories = avgCalories;
+        _avgProteins = avgProteins;
+        _avgFats = avgFats;
+        _avgCarbs = avgCarbs;
+        _daysWithMeals = daysWithMeals;
+        _daysWithinCalorieGoal = daysWithinGoal;
+        _calorieSpots = spots;
+        _calorieLabels = labels;
+        _calorieMaxDays = periodDays;
+        _isLoading = false;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
     return Scaffold(
-      appBar: AppBar(title: const Text('Сводка')),
+      appBar: AppBar(
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Сводка'),
+            Text(
+              '${DateFormat('dd.MM.yyyy').format(_range.start)} – ${DateFormat('dd.MM.yyyy').format(_range.end)}',
+              style: theme.textTheme.bodySmall,
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.date_range),
+            tooltip: 'Выбрать период',
+            onPressed: _pickRange,
+          ),
+        ],
+      ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
-          : _records.isEmpty
-              ? const Center(child: Text('Нет данных'))
-              : Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Статистика за 30 дней',
-                          style: TextStyle(
-                              fontSize: 20, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 16),
-                      _buildStatRow('Среднее', _average.toStringAsFixed(1)),
-                      _buildStatRow('Минимум', _min.toStringAsFixed(1)),
-                      _buildStatRow('Максимум', _max.toStringAsFixed(1)),
-                      const SizedBox(height: 24),
-                      const Text('Целевые показатели',
-                          style: TextStyle(
-                              fontSize: 18, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 8),
-                      _buildTargetStat('В целевом диапазоне', _targetDays,
-                          Colors.green),
-                      _buildTargetStat(
-                          'Выше цели', _aboveTarget, Colors.red),
-                      _buildTargetStat(
-                          'Ниже цели', _belowTarget, Colors.orange),
-                    ],
+          : RefreshIndicator(
+              onRefresh: _loadSummary,
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  if (_sugarRecords.isNotEmpty) ...[
+                    Text('Сахар',
+                        style: theme.textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 12),
+                    _buildSugarStatsCard(theme),
+                    const SizedBox(height: 16),
+                    SugarGraph(records: _sugarRecords),
+                    const SizedBox(height: 24),
+                  ],
+                  if (_daysWithMeals > 0) ...[
+                    Text('Питание',
+                        style: theme.textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 12),
+                    _buildNutritionStatsCard(theme),
+                    const SizedBox(height: 16),
+                    _buildCalorieGraph(theme),
+                    const SizedBox(height: 24),
+                  ],
+                  if (_sugarRecords.isEmpty && _daysWithMeals == 0)
+                    Center(
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 80),
+                        child: Column(
+                          children: [
+                            Icon(Icons.analytics,
+                                size: 64, color: theme.disabledColor),
+                            const SizedBox(height: 16),
+                            const Text('Нет данных за выбранный период'),
+                            const SizedBox(height: 8),
+                            Text('Добавьте записи о сахаре и питании',
+                                style: TextStyle(color: theme.disabledColor)),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+    );
+  }
+
+  Widget _buildSugarStatsCard(ThemeData theme) {
+    final normalPercent =
+        _sugarTotal > 0 ? (_sugarInNormal / _sugarTotal * 100).round() : 0;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Среднее', style: TextStyle(color: Colors.grey.shade600)),
+                Text(_avgSugar.toStringAsFixed(1),
+                    style: TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        color: _getSugarColor(_avgSugar))),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _statColumn('Мин', _minSugar.toStringAsFixed(1), Colors.blue),
+                _statColumn('Макс', _maxSugar.toStringAsFixed(1), Colors.orange),
+                _statColumn('В норме', '$normalPercent%', Colors.green),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text('$_sugarInNormal из $_sugarTotal измерений в диапазоне 4.0–7.0',
+                style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNutritionStatsCard(ThemeData theme) {
+    final goalPercent = _daysWithMeals > 0
+        ? (_daysWithinCalorieGoal / _daysWithMeals * 100).round()
+        : 0;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Среднее в день',
+                    style: TextStyle(color: Colors.grey.shade600)),
+                Text('${_avgCalories.round()}',
+                    style: const TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.orange)),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _statColumn('Белки', _avgProteins.toStringAsFixed(1), Colors.red),
+                _statColumn('Жиры', _avgFats.toStringAsFixed(1), Colors.blue),
+                _statColumn('Углеводы', _avgCarbs.toStringAsFixed(1),
+                    Colors.brown),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Divider(),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Дней с записями',
+                    style: TextStyle(color: Colors.grey.shade600)),
+                Text('$_daysWithMeals',
+                    style: const TextStyle(fontWeight: FontWeight.bold)),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Дней в цели ($_calorieGoal ккал)',
+                    style: TextStyle(color: Colors.grey.shade600)),
+                Text('$goalPercent%',
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: goalPercent >= 70 ? Colors.green : Colors.orange)),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCalorieGraph(ThemeData theme) {
+    if (_calorieSpots.isEmpty) return const SizedBox.shrink();
+
+    final yValues = _calorieSpots.map((s) => s.y).toList();
+    final yMax = yValues.reduce((a, b) => a > b ? a : b);
+    final maxY = (yMax * 1.15).ceilToDouble();
+    final xInterval = (_calorieMaxDays / 6).ceilToDouble().clamp(1.0, double.infinity);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Калории по дням', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 200,
+          child: LineChart(
+            LineChartData(
+              gridData: FlGridData(
+                  show: true, drawHorizontalLine: true, drawVerticalLine: false),
+              titlesData: FlTitlesData(
+                leftTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 40,
+                    getTitlesWidget: (value, meta) =>
+                        Text(value.round().toString(),
+                            style: const TextStyle(fontSize: 10)),
                   ),
                 ),
-    );
-  }
-
-  Widget _buildStatRow(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(label, style: const TextStyle(fontSize: 16)),
-          Text(value,
-              style: const TextStyle(
-                  fontSize: 16, fontWeight: FontWeight.bold)),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildTargetStat(String label, int count, Color color) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          Container(
-            width: 12,
-            height: 12,
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.8),
-              shape: BoxShape.circle,
+                bottomTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 30,
+                    interval: xInterval,
+                    getTitlesWidget: (value, meta) {
+                      final date = _range.start.add(Duration(days: value.round()));
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text('${date.day}.${date.month}',
+                            style: const TextStyle(fontSize: 9)),
+                      );
+                    },
+                  ),
+                ),
+                topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                rightTitles:
+                    AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              borderData: FlBorderData(show: false),
+              minX: 0,
+              maxX: _calorieMaxDays,
+              minY: 0,
+              maxY: maxY,
+              lineBarsData: [
+                LineChartBarData(
+                  spots: _calorieSpots,
+                  isCurved: true,
+                  color: Colors.orange,
+                  barWidth: 2,
+                  isStrokeCapRound: true,
+                  dotData: FlDotData(show: _calorieSpots.length < 30),
+                  belowBarData:
+                      BarAreaData(show: true, color: Colors.orange.withOpacity(0.1)),
+                ),
+              ],
+              lineTouchData: LineTouchData(
+                touchTooltipData: LineTouchTooltipData(
+                  getTooltipItems: (touchedSpots) => touchedSpots
+                      .map((spot) => LineTooltipItem(
+                            '${spot.y.round()} ккал',
+                            const TextStyle(color: Colors.white, fontSize: 12),
+                          ))
+                      .toList(),
+                ),
+              ),
             ),
           ),
-          const SizedBox(width: 8),
-          Text('$label: $count', style: const TextStyle(fontSize: 16)),
-        ],
-      ),
+        ),
+      ],
     );
+  }
+
+  Widget _statColumn(String label, String value, Color color) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label, style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
+        const SizedBox(height: 4),
+        Text(value,
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: color)),
+      ],
+    );
+  }
+
+  Color _getSugarColor(double value) {
+    if (value < 4.0) return Colors.blue;
+    if (value > 7.0) return Colors.red;
+    return Colors.green;
   }
 }
