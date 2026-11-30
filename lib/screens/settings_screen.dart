@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../database/database_helper.dart';
+import '../services/local_food_service.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -14,6 +15,99 @@ class _SettingsScreenState extends State<SettingsScreen> {
   double _calorieGoal = 2000;
   String _sugarUnit = 'mmol/L';
   bool _darkTheme = false;
+
+  final LocalFoodService _localFoodService = LocalFoodService();
+  bool _isDownloading = false;
+  double _downloadProgress = 0.0;
+  int? _dbSizeMb;
+  bool _dbAvailable = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkDatabaseStatus();
+  }
+
+  Future<void> _checkDatabaseStatus() async {
+    final available = await _localFoodService.isDbAvailable();
+    int? size;
+    if (available) {
+      size = await _localFoodService.getDatabaseSizeMb();
+    }
+    if (mounted) {
+      setState(() {
+        _dbAvailable = available;
+        _dbSizeMb = size;
+      });
+    }
+  }
+
+  Future<void> _downloadDatabase() async {
+    if (_isDownloading) return;
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Загрузить базу продуктов?'),
+        content: const Text(
+          'Будет скачан файл ~200 МБ с локального сервера '
+          '192.168.1.92. Убедитесь, что вы подключены к той же сети.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Загрузить'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm != true) return;
+
+    setState(() {
+      _isDownloading = true;
+      _downloadProgress = 0.0;
+    });
+
+    try {
+      await _localFoodService.downloadDatabase(
+        onProgress: (progress) {
+          if (mounted) {
+            setState(() {
+              _downloadProgress = progress;
+            });
+          }
+        },
+      );
+
+      final size = await _localFoodService.getDatabaseSizeMb();
+      if (mounted) {
+        setState(() {
+          _dbAvailable = true;
+          _dbSizeMb = size;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('База загружена! Размер: ${size ?? 0} МБ')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка загрузки: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isDownloading = false;
+        });
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -154,6 +248,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Card(
             child: Column(
               children: [
+                ListTile(
+                  leading: const Icon(Icons.download),
+                  title: const Text('Загрузить базу продуктов'),
+                  subtitle: _dbAvailable
+                      ? Text('Установлена: $_dbSizeMb МБ')
+                      : const Text('Скачать с локального сервера (192.168.1.92)'),
+                  trailing: _isDownloading
+                      ? SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(
+                            value: _downloadProgress > 0 ? _downloadProgress : null,
+                            strokeWidth: 2,
+                          ),
+                        )
+                      : const Icon(Icons.chevron_right),
+                  onTap: _isDownloading ? null : _downloadDatabase,
+                ),
+                const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.file_download),
                   title: const Text('Экспорт CSV'),
