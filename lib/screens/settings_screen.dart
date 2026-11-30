@@ -1,0 +1,236 @@
+import 'package:flutter/material.dart';
+import '../database/database_helper.dart';
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  double _minSugar = 4.0;
+  double _maxSugar = 7.0;
+  double _calorieGoal = 2000;
+  String _sugarUnit = 'mmol/L';
+  bool _darkTheme = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Настройки')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // Sugar target range
+          Text('Целевой диапазон сахара', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'От',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                            Text(
+                              '${_minSugar.toStringAsFixed(1)} $_sugarUnit',
+                              style: theme.textTheme.titleLarge,
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              'До',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                            Text(
+                              '${_maxSugar.toStringAsFixed(1)} $_sugarUnit',
+                              style: theme.textTheme.titleLarge,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  RangeSlider(
+                    values: RangeValues(_minSugar, _maxSugar),
+                    min: 2.0,
+                    max: 15.0,
+                    divisions: 52,
+                    labels: RangeLabels(
+                      '${_minSugar.toStringAsFixed(1)}',
+                      '${_maxSugar.toStringAsFixed(1)}',
+                    ),
+                    onChanged: (values) {
+                      setState(() {
+                        _minSugar = values.start;
+                        _maxSugar = values.end;
+                      });
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // Calorie goal
+          Text('Норма калорий', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: ListTile(
+              title: Text('${_calorieGoal.toInt()} ккал в день'),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.remove),
+                    onPressed: () => _adjustCalories(-100),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.add),
+                    onPressed: () => _adjustCalories(100),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // Units
+          Text('Единицы измерения', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: SwitchListTile(
+              title: const Text('mmol/L'),
+              subtitle: Text(
+                _sugarUnit == 'mmol/L' ? 'Текущая единица' : 'Нажмите чтобы переключить',
+              ),
+              value: _sugarUnit == 'mmol/L',
+              onChanged: (v) {
+                setState(() {
+                  _sugarUnit = v ? 'mmol/L' : 'mg/dL';
+                });
+              },
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // Theme
+          Text('Оформление', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: SwitchListTile(
+              title: const Text('Тёмная тема'),
+              value: _darkTheme,
+              onChanged: (v) {
+                setState(() => _darkTheme = v);
+              },
+              secondary: Icon(
+                _darkTheme ? Icons.dark_mode : Icons.light_mode,
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // Data management
+          Text('Данные', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.file_download),
+                  title: const Text('Экспорт CSV'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Экспорт CSV...')),
+                    );
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.picture_as_pdf),
+                  title: const Text('Экспорт PDF'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Экспорт PDF...')),
+                    );
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.cloud_sync),
+                  title: const Text('Синхронизация'),
+                  subtitle: const Text('Сервер: 192.168.1.92'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showSyncInfo(context),
+                ),
+              ],
+            ),
+          ),
+
+          // Disclaimer
+          const SizedBox(height: 24),
+          Card(
+            color: Colors.amber.shade50,
+            child: const Padding(
+              padding: EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  Icon(Icons.info_outline, color: Colors.amber),
+                  SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Приложение не является медицинским изделием '
+                      'и не заменяет консультацию врача.',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 32),
+        ],
+      ),
+    );
+  }
+
+  void _adjustCalories(int delta) {
+    setState(() {
+      _calorieGoal = (_calorieGoal + delta).clamp(500, 5000);
+    });
+  }
+
+  void _showSyncInfo(BuildContext context) {
+    showAboutDialog(
+      context: context,
+      applicationName: 'Дневник сахара и питания',
+      applicationVersion: '1.0.0',
+      children: [
+        const Text('Сервер синхронизации: http://192.168.1.92:8888'),
+        const SizedBox(height: 8),
+        const Text('Данные синхронизируются автоматически '
+            'при подключении к локальной сети.'),
+      ],
+    );
+  }
+}
