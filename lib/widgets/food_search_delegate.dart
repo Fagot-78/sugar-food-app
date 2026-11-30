@@ -15,9 +15,10 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   Timer? _debounce;
   String _debouncedQuery = '';
   Future<SearchResult>? _searchFuture;
+  String _lastError = '';
 
   @override
-  String get searchFieldLabel => '\u041f\u043e\u0438\u0441\u043a \u043f\u0440\u043e\u0434\u0443\u043a\u0442\u043e\u0432...';
+  String get searchFieldLabel => 'Поиск продуктов...';
 
   @override
   ThemeData appBarTheme(BuildContext context) => Theme.of(context);
@@ -37,12 +38,13 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   @override
   Widget buildResults(BuildContext context) {
-    if (query.isNotEmpty) {
-      _debouncedQuery = '';
+    // Enter нажат: выполняем поиск СРАЗУ, без debounce, и показываем
+    // тот же вид, что и при наборе текста. Никаких showSuggestions.
+    if (query.isNotEmpty && _debouncedQuery != query) {
+      _debouncedQuery = query;
       _searchFuture = _searchProducts(query);
-      showSuggestions(context);
     }
-    return const Center(child: Text('\u041d\u0430\u0436\u043c\u0438\u0442\u0435 \u043d\u0430 \u043f\u0440\u043e\u0434\u0443\u043a\u0442 \u0434\u043b\u044f \u0432\u044b\u0431\u043e\u0440\u0430'));
+    return _buildSearchView(context);
   }
 
   @override
@@ -54,11 +56,13 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
     _debounce?.cancel();
     final currentQuery = query;
-    _debounce = Timer(const Duration(milliseconds: 500), () {
+    _debounce = Timer(const Duration(milliseconds: 400), () {
       if (_debouncedQuery != currentQuery) {
         _debouncedQuery = currentQuery;
-        _searchFuture = _searchProducts(_debouncedQuery);
-        showSuggestions(context);
+        _searchFuture = _searchProducts(currentQuery);
+        if (context is BuildContext) {
+          showResults(context);
+        }
       }
     });
 
@@ -67,7 +71,7 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           CircularProgressIndicator(),
           SizedBox(height: 16),
-          Text('\u041f\u043e\u0438\u0441\u043a...'),
+          Text('Поиск...'),
         ]),
       );
     }
@@ -77,17 +81,22 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
+    _lastError = '';
 
-    // 1. Search local downloaded database
+    // 1. Локальная база продуктов
     try {
       final available = await _localService.isDbAvailable();
-      if (available) {
+      if (!available) {
+        _lastError = 'База не установлена. Загрузите её в Настройках.';
+      } else {
         final products = await _localService.searchProducts(query);
         allProducts.addAll(products);
       }
-    } catch (_) {}
+    } catch (e) {
+      _lastError = 'Локальная база: $e';
+    }
 
-    // 2. Search manual products from app database
+    // 2. Ручные продукты из приложения
     try {
       final manualProducts = await _db.searchManualProducts(query);
       for (final m in manualProducts) {
@@ -113,9 +122,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
         }
-        if (snapshot.hasError) {
-          return _buildErrorView(context);
-        }
         final result = snapshot.data;
         if (result == null || result.products.isEmpty) {
           return _buildEmptyView(context);
@@ -127,32 +133,22 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   Widget _buildEmptyView(BuildContext context) {
     return Center(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        const Icon(Icons.search_off, size: 64, color: Colors.grey),
-        const SizedBox(height: 16),
-        const Text('\u041f\u0440\u043e\u0434\u0443\u043a\u0442\u044b \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u044b \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u043e'),
-        const SizedBox(height: 8),
-        const Text('\u041f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0434\u0440\u0443\u0433\u043e\u0439 \u0437\u0430\u043f\u0440\u043e\u0441', style: TextStyle(color: Colors.grey)),
-      ]),
-    );
-  }
-
-  Widget _buildErrorView(BuildContext context) {
-    return Center(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        const Icon(Icons.error_outline, size: 64, color: Colors.orange),
-        const SizedBox(height: 16),
-        const Text('\u041e\u0448\u0438\u0431\u043a\u0430 \u043f\u043e\u0438\u0441\u043a\u0430'),
-        const SizedBox(height: 12),
-        ElevatedButton.icon(
-          onPressed: () {
-            _searchFuture = _searchProducts(_debouncedQuery);
-            showSuggestions(context);
-          },
-          icon: const Icon(Icons.refresh),
-          label: const Text('\u041f\u043e\u0432\u0442\u043e\u0440\u0438\u0442\u044c'),
-        ),
-      ]),
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Icon(Icons.search_off, size: 64, color: Colors.grey),
+          const SizedBox(height: 16),
+          const Text('Продукты не найдены локально'),
+          if (_lastError.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Text(
+              _lastError,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.red, fontSize: 12),
+            ),
+          ],
+        ]),
+      ),
     );
   }
 
@@ -161,7 +157,7 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         const Icon(Icons.restaurant, size: 64, color: Colors.grey),
         const SizedBox(height: 16),
-        const Text('\u041d\u0430\u0439\u0434\u0438\u0442\u0435 \u043f\u0440\u043e\u0434\u0443\u043a\u0442 \u043f\u043e \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u044e'),
+        const Text('Найдите продукт по названию'),
       ]),
     );
   }
@@ -174,11 +170,11 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
         return ListTile(
           title: Text(product.name),
           subtitle: product.isManual
-              ? Text('\u0420\u0443\u0447\u043d\u043e\u0439', style: TextStyle(color: Colors.deepPurple.shade400, fontSize: 12))
+              ? Text('Ручной', style: TextStyle(color: Colors.deepPurple.shade400, fontSize: 12))
               : (product.brands != null && product.brands!.isNotEmpty
                   ? Text(product.brands!, style: const TextStyle(color: Colors.grey, fontSize: 12))
                   : null),
-          trailing: Text('${product.calories100g?.toStringAsFixed(0) ?? "?"} \u043a\u043a\u0430\u043b'),
+          trailing: Text('${product.calories100g?.toStringAsFixed(0) ?? "?"} ккал'),
           onTap: () => close(context, product),
         );
       },
