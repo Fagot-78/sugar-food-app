@@ -1,3 +1,6 @@
+import '../utils/app_logger.dart';
+import 'dart:io';
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../models/sugar_record.dart';
@@ -25,7 +28,7 @@ class DatabaseHelper {
     final path = join(dbPath, _dbName);
     return openDatabase(
       path,
-      version: 7,
+      version: 9,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -56,6 +59,17 @@ class DatabaseHelper {
       await _createProductUsageTable(db);
       try { await db.execute('ALTER TABLE manual_products ADD COLUMN last_used_at TEXT'); } catch (_) {}
       try { await db.execute('ALTER TABLE manual_products ADD COLUMN use_count INTEGER DEFAULT 0'); } catch (_) {}
+    }
+    // Миграция 8 → 9: создаём таблицу food_entries для legacy-записей
+    if (oldVersion < 9) {
+      await db.execute('''CREATE TABLE IF NOT EXISTS food_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        date_time TEXT NOT NULL,
+        product_json TEXT NOT NULL,
+        grams REAL NOT NULL,
+        updated_at TEXT,
+        synced INTEGER DEFAULT 0
+      )''');
     }
   }
 
@@ -285,8 +299,25 @@ class DatabaseHelper {
   // ---- Sugar records ----
 
   Future<int> insertSugarRecord(SugarRecord record) async {
-    final db = await database;
-    return db.insert('sugar_records', record.toMap());
+    try {
+      await AppLogger.log('insertSugarRecord: начинаю вставку');
+      final db = await database;
+      final id = await db.insert('sugar_records', record.toMap());
+      await AppLogger.log('insertSugarRecord: вставлено id=\$id', level: 'SUCCESS');
+      return id;
+    } catch (e) {
+      await AppLogger.log('insertSugarRecord ошибка: \$e', level: 'ERROR');
+      // Записываем ошибку в файл для диагностики
+      try {
+        final dir = await getApplicationDocumentsDirectory();
+        final logFile = File('${dir.path}/error_log.txt');
+        await logFile.writeAsString(
+          '${DateTime.now().toIso8601String()}: insertSugarRecord error: $e\n',
+          mode: FileMode.append,
+        );
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   Future<List<SugarRecord>> getSugarRecords({String? date}) async {
@@ -350,17 +381,21 @@ class DatabaseHelper {
 
   Future<void> upsertSugarRecordFromServer(Map<String, dynamic> data) async {
     final db = await database;
-    final id = data['id'];
+    // Убираем device_id — его нет в локальной схеме
+    final filtered = Map<String, dynamic>.from(data);
+    filtered.remove('device_id');
+    
+    final id = filtered['id'];
     if (id != null) {
       final existing = await db.query('sugar_records',
           where: 'id = ?', whereArgs: [id]);
       if (existing.isNotEmpty) {
-        await db.update('sugar_records', data,
+        await db.update('sugar_records', filtered,
             where: 'id = ?', whereArgs: [id]);
         return;
       }
     }
-    await db.insert('sugar_records', data);
+    await db.insert('sugar_records', filtered);
   }
 
   // ---- Food entries (legacy) ----
@@ -389,13 +424,17 @@ class DatabaseHelper {
 
   Future<void> upsertFoodEntryFromServer(Map<String, dynamic> data) async {
     final db = await database;
+    // Убираем device_id — его нет в локальной схеме
+    final filtered = Map<String, dynamic>.from(data);
+    filtered.remove('device_id');
+    
     final existing = await db.query('food_entries',
-        where: 'id = ?', whereArgs: [data['id']]);
+        where: 'id = ?', whereArgs: [filtered['id']]);
     if (existing.isEmpty) {
-      await db.insert('food_entries', data);
+      await db.insert('food_entries', filtered);
     } else {
-      await db.update('food_entries', data,
-          where: 'id = ?', whereArgs: [data['id']]);
+      await db.update('food_entries', filtered,
+          where: 'id = ?', whereArgs: [filtered['id']]);
     }
   }
 

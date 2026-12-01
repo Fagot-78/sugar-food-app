@@ -1,3 +1,4 @@
+import '../utils/app_logger.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/sugar_record.dart';
@@ -30,6 +31,7 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
   }
 
   Future<void> _loadRecords() async {
+    await AppLogger.log('_loadRecords: начинаю загрузку');
     setState(() => _isLoading = true);
     List<SugarRecord> records = [];
     try {
@@ -320,15 +322,22 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
   }
 
   Future<void> _showAddDialog(BuildContext context) async {
+    await AppLogger.log('Открываю диалог добавления записи');
     final record = await showDialog<SugarRecord>(
       context: context,
       builder: (ctx) => _SugarRecordDialog(),
     );
+    await AppLogger.log('Результат диалога: \$record', level: record != null ? 'SUCCESS' : 'WARN');
     if (record != null) {
       try {
-        await _db.insertSugarRecord(record);
-        _loadRecords();
+        await AppLogger.log('Вставляю запись: \$record');
+        final id = await _db.insertSugarRecord(record);
+        await AppLogger.log('Запись вставлена с id=\$id', level: 'SUCCESS');
+        await AppLogger.log('Вызываю _loadRecords()');
+        await _loadRecords();
+        await AppLogger.log('_loadRecords завершён', level: 'SUCCESS');
       } catch (e) {
+        await AppLogger.log('Ошибка вставки: \$e', level: 'ERROR');
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text('Ошибка сохранения: $e')),
@@ -517,24 +526,36 @@ class _SugarRecordDialogState extends State<_SugarRecordDialog> {
         ),
         FilledButton(
           onPressed: () {
+            print('SugarRecordDialog: нажата кнопка');
             if (_formKey.currentState!.validate()) {
-              final dateTime = DateTime(
-                _selectedDate.year,
-                _selectedDate.month,
-                _selectedDate.day,
-                _selectedTime.hour,
-                _selectedTime.minute,
-              );
-              final record = SugarRecord(
-                id: widget.existing?.id,
-                dateTime: dateTime,
-                value: double.parse(_valueController.text),
-                unit: 'mmol/L',
-                context: _selectedContext,
-                note:
-                    _noteController.text.isEmpty ? null : _noteController.text,
-              );
-              Navigator.pop(context, record);
+              print('SugarRecordDialog: форма валидна');
+              try {
+                final dateTime = DateTime(
+                  _selectedDate.year,
+                  _selectedDate.month,
+                  _selectedDate.day,
+                  _selectedTime.hour,
+                  _selectedTime.minute,
+                );
+                final record = SugarRecord(
+                  id: widget.existing?.id,
+                  dateTime: dateTime,
+                  value: double.parse(_valueController.text),
+                  unit: 'mmol/L',
+                  context: _selectedContext,
+                  note:
+                      _noteController.text.isEmpty ? null : _noteController.text,
+                );
+                print('SugarRecordDialog: создаю запись \$record');
+                Navigator.pop(context, record);
+              } catch (e) {
+                print('SugarRecordDialog: ошибка создания: \$e');
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Ошибка: \$e')),
+                );
+              }
+            } else {
+              print('SugarRecordDialog: форма не валидна');
             }
           },
           child: Text(isEdit ? 'Сохранить' : 'Добавить'),

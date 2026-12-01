@@ -3,6 +3,9 @@ import '../database/database_helper.dart';
 import '../services/local_food_service.dart';
 import '../config.dart';
 import 'diagnostics_screen.dart';
+import 'sync_screen.dart';
+import 'backup_screen.dart';
+import 'log_viewer_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -52,8 +55,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Загрузить базу продуктов?'),
         content: const Text(
-          'Будет скачан файл ~258 МБ с локального сервера '
-          '${AppConfig.serverBaseUrl}. Убедитесь, что вы подключены к той же сети.',
+          'Будет скачан файл ~258 МБ с локального сервера. '
+          'Убедитесь, что вы подключены к той же сети.',
         ),
         actions: [
           TextButton(
@@ -120,7 +123,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Sugar target range
+          // Синхронизация и бэкап
+          Text('Синхронизация', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.cloud_sync),
+                  title: const Text('Синхронизация данных'),
+                  subtitle: Text('Сервер: ${AppConfig.serverBaseUrl}'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const SyncScreen()),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.backup),
+                  title: const Text('Бэкап данных'),
+                  subtitle: const Text('Локальное резервное копирование'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const BackupScreen()),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // Целевой диапазон сахара
           Text('Целевой диапазон сахара', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
@@ -179,7 +214,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 24),
 
-          // Calorie goal
+          // Норма калорий
           Text('Норма калорий', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
@@ -202,14 +237,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 24),
 
-          // Units
+          // Единицы измерения
           Text('Единицы измерения', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
             child: SwitchListTile(
               title: const Text('mmol/L'),
               subtitle: Text(
-                _sugarUnit == 'mmol/L' ? 'Текущая единица' : 'Нажмите чтобы переключить',
+                _sugarUnit == 'mmol/L'
+                    ? 'Текущая единица'
+                    : 'Нажмите чтобы переключить',
               ),
               value: _sugarUnit == 'mmol/L',
               onChanged: (v) {
@@ -221,7 +258,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 24),
 
-          // Theme
+          // Оформление
           Text('Оформление', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
@@ -238,7 +275,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 24),
 
-          // Data management
+          // Данные
           Text('Данные', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
@@ -255,7 +292,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           width: 24,
                           height: 24,
                           child: CircularProgressIndicator(
-                            value: _downloadProgress > 0 ? _downloadProgress : null,
+                            value: _downloadProgress > 0
+                                ? _downloadProgress
+                                : null,
                             strokeWidth: 2,
                           ),
                         )
@@ -269,44 +308,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   subtitle: const Text('Проверить состояние базы данных'),
                   onTap: () => Navigator.push(
                     context,
-                    MaterialPageRoute(builder: (_) => const DiagnosticsScreen()),
+                    MaterialPageRoute(
+                        builder: (_) => const DiagnosticsScreen()),
                   ),
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  leading: const Icon(Icons.file_download),
-                  title: const Text('Экспорт CSV'),
+                  leading: const Icon(Icons.list_alt),
+                  title: const Text('Просмотр логов'),
+                  subtitle: const Text('Журнал работы приложения'),
                   trailing: const Icon(Icons.chevron_right),
-                  onTap: () {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Экспорт CSV...')),
-                    );
-                  },
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.picture_as_pdf),
-                  title: const Text('Экспорт PDF'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Экспорт PDF...')),
-                    );
-                  },
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.cloud_sync),
-                  title: const Text('Синхронизация'),
-                  subtitle: const Text('Сервер: ${AppConfig.serverBaseUrl}'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _showSyncInfo(context),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const LogViewerScreen()),
+                  ),
                 ),
               ],
             ),
           ),
 
-          // Disclaimer
+          // Дисклеймер
           const SizedBox(height: 24),
           Card(
             color: Colors.amber.shade50,
@@ -337,19 +359,5 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _calorieGoal = (_calorieGoal + delta).clamp(500, 5000);
     });
-  }
-
-  void _showSyncInfo(BuildContext context) {
-    showAboutDialog(
-      context: context,
-      applicationName: 'Дневник сахара и питания',
-      applicationVersion: '1.0.0',
-      children: [
-        const Text('Сервер синхронизации: ${AppConfig.serverBaseUrl}'),
-        const SizedBox(height: 8),
-        const Text('Данные синхронизируются автоматически '
-            'при подключении к локальной сети.'),
-      ],
-    );
   }
 }

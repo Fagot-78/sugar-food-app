@@ -1,7 +1,7 @@
 name: sugar_food_app
 description: "Дневник сахара и питания"
 publish_to: 'none'
-version: 1.0.33+24
+version: 1.0.41+32
 
 environment:
   sdk: ^3.6.0
