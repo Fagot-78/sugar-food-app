@@ -21,6 +21,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   double _maxSugar = 7.0;
   double _minCalories = 1500;
   double _maxCalories = 2500;
+  double _caloriePerMeal = 800;
   String _sugarUnit = 'mmol/L';
   final LocalFoodService _localFoodService = LocalFoodService();
   bool _isDownloading = false;
@@ -42,6 +43,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _maxSugar = prefs.getDouble('max_sugar') ?? 7.0;
       _minCalories = prefs.getDouble('calorie_min') ?? 1500.0;
       _maxCalories = prefs.getDouble('calorie_max') ?? 2500.0;
+      _caloriePerMeal = prefs.getDouble('calorie_per_meal') ?? 800.0;
       _sugarUnit = prefs.getString('sugar_unit') ?? 'mmol/L';
     });
   }
@@ -56,6 +58,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('calorie_min', _minCalories);
     await prefs.setDouble('calorie_max', _maxCalories);
+  }
+
+  Future<void> _saveCaloriePerMeal() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('calorie_per_meal', _caloriePerMeal);
   }
 
   Future<void> _saveUnit() async {
@@ -217,7 +224,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 24),
-          Text('Норма калорий (диапазон)', style: theme.textTheme.titleMedium),
+          Text('Норма калорий за день', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
             child: Padding(
@@ -263,6 +270,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       _maxCalories = values.end;
                     }),
                     onChangeEnd: (_) => _saveCalories(),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+          Text('Норма калорий на один приём',
+              style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Максимум за один приём: ${_caloriePerMeal.round()} ккал',
+                      style: theme.textTheme.titleLarge),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Полоска у приёма пищи зелёная в норме, янтарная при превышении, красная при сильном превышении.',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: Colors.grey.shade600),
+                  ),
+                  const SizedBox(height: 16),
+                  Slider(
+                    value: _caloriePerMeal,
+                    min: 200,
+                    max: 2000,
+                    divisions: 36,
+                    label: '${_caloriePerMeal.round()} ккал',
+                    onChanged: (v) => setState(() => _caloriePerMeal = v),
+                    onChangeEnd: (v) => _saveCaloriePerMeal(),
                   ),
                 ],
               ),

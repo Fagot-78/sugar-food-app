@@ -22,15 +22,8 @@ class _FoodScreenState extends State<FoodScreen> {
   bool _isLoading = true;
   double _minCalories = 1500;
   double _maxCalories = 2500;
+  double _caloriePerMeal = 800;
 
-  static const mealColors = {
-    'Завтрак': Color(0xFF66BB6A),
-    'Второй завтрак': Color(0xFF81C784),
-    'Обед': Color(0xFFFF7043),
-    'Полдник': Color(0xFFFFA726),
-    'Ужин': Color(0xFF42A5F5),
-    'Перекус': Color(0xFFAB47BC),
-  };
   static const int _maxVisibleProducts = 3;
 
   @override
@@ -45,6 +38,7 @@ class _FoodScreenState extends State<FoodScreen> {
       setState(() {
         _minCalories = prefs.getDouble('calorie_min') ?? 1500.0;
         _maxCalories = prefs.getDouble('calorie_max') ?? 2500.0;
+        _caloriePerMeal = prefs.getDouble('calorie_per_meal') ?? 800.0;
       });
     } catch (_) {}
     await _loadAllData();
@@ -90,9 +84,17 @@ class _FoodScreenState extends State<FoodScreen> {
       _mealsOn(date).fold(0.0, (s, m) => s + m.totalCalories) +
       _entriesOn(date).fold(0.0, (s, e) => s + e.calories);
 
+  // Пилюля дня: по дневному диапазону
   Color _dayBadgeColor(double cal) {
     if (cal > _maxCalories) return Colors.red.shade400;
     if (cal < _minCalories) return Colors.amber.shade400;
+    return Colors.green.shade400;
+  }
+
+  // Полоска приёма: по порогу на один приём
+  Color _mealBarColor(double cal) {
+    if (cal > _caloriePerMeal * 1.5) return Colors.red.shade400;
+    if (cal > _caloriePerMeal) return Colors.amber.shade400;
     return Colors.green.shade400;
   }
 
@@ -228,7 +230,7 @@ class _FoodScreenState extends State<FoodScreen> {
   }
 
   Widget _buildMealCard(ThemeData theme, MealEntry meal) {
-    final color = mealColors[meal.mealType] ?? Colors.grey;
+    final color = _mealBarColor(meal.totalCalories);
     final time = DateFormat('HH:mm').format(meal.dateTime);
     final products = meal.items;
     final visibleProducts = products.take(_maxVisibleProducts).toList();
@@ -315,9 +317,16 @@ class _FoodScreenState extends State<FoodScreen> {
   }
 
   Widget _buildLegacyTile(ThemeData theme, FoodEntry entry) {
+    final color = _mealBarColor(entry.calories);
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: ListTile(
+        leading: Container(
+          width: 4,
+          height: 44,
+          decoration:
+              BoxDecoration(color: color, borderRadius: BorderRadius.circular(2)),
+        ),
         title: Text(entry.product.name,
             maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: Text(

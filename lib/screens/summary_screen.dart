@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:intl/intl.dart';
@@ -16,6 +17,7 @@ class SummaryScreen extends StatefulWidget {
 
 class _SummaryScreenState extends State<SummaryScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
+  StreamSubscription<void>? _changesSubscription;
   DateTimeRange _range = DateTimeRange(
     start: DateTime.now().subtract(const Duration(days: 7)),
     end: DateTime.now(),
@@ -33,30 +35,25 @@ class _SummaryScreenState extends State<SummaryScreen> {
   double _avgCarbs = 0;
   int _daysWithMeals = 0;
   int _daysWithinCalorieGoal = 0;
-  double _sugarMin = 4.0;
-  double _sugarMax = 7.0;
-  double _calorieMin = 1500;
-  double _calorieMax = 2500;
+  double _calorieGoal = 2500;
+  double _minSugarRange = 4.0;
+  double _maxSugarRange = 7.0;
   List<FlSpot> _calorieSpots = [];
-  List<String> _calorieLabels = [];
   double _calorieMaxDays = 1;
 
   @override
   void initState() {
     super.initState();
     _loadSummary();
+    _changesSubscription = _db.changes.listen((_) {
+      if (mounted) _loadSummary();
+    });
   }
 
-  Future<void> _loadSettings() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      setState(() {
-        _sugarMin = prefs.getDouble('min_sugar') ?? 4.0;
-        _sugarMax = prefs.getDouble('max_sugar') ?? 7.0;
-        _calorieMin = prefs.getDouble('calorie_min') ?? 1500.0;
-        _calorieMax = prefs.getDouble('calorie_max') ?? 2500.0;
-      });
-    } catch (_) {}
+  @override
+  void dispose() {
+    _changesSubscription?.cancel();
+    super.dispose();
   }
 
   Future<void> _pickRange() async {
@@ -73,8 +70,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
   }
 
   Future<void> _loadSummary() async {
-    await _loadSettings();
     setState(() => _isLoading = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _calorieGoal = prefs.getDouble('calorie_max') ?? 2500.0;
+      _minSugarRange = prefs.getDouble('min_sugar') ?? 4.0;
+      _maxSugarRange = prefs.getDouble('max_sugar') ?? 7.0;
+    } catch (_) {}
     final start = _range.start;
     final end = _range.end;
     List<SugarRecord> sugarRecords = [];
@@ -102,7 +104,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
       avgSugar = values.reduce((a, b) => a + b) / values.length;
       minSugar = values.reduce((a, b) => a < b ? a : b);
       maxSugar = values.reduce((a, b) => a > b ? a : b);
-      sugarInNormal = values.where((v) => v >= _sugarMin && v <= _sugarMax).length;
+      sugarInNormal =
+          values.where((v) => v >= _minSugarRange && v <= _maxSugarRange).length;
     }
     final mealsByDay = <String, List<MealEntry>>{};
     for (final meal in meals) {
@@ -125,24 +128,26 @@ class _SummaryScreenState extends State<SummaryScreen> {
       totalProteins += dayProteins;
       totalFats += dayFats;
       totalCarbs += dayCarbs;
-      if (dayCalories >= _calorieMin && dayCalories <= _calorieMax) daysWithinGoal++;
+      if (dayCalories <= _calorieGoal) daysWithinGoal++;
     }
     final daysWithMeals = mealsByDay.length;
-    final avgCalories = daysWithMeals > 0 ? (totalCalories / daysWithMeals).toDouble() : 0.0;
-    final avgProteins = daysWithMeals > 0 ? (totalProteins / daysWithMeals).toDouble() : 0.0;
-    final avgFats = daysWithMeals > 0 ? (totalFats / daysWithMeals).toDouble() : 0.0;
-    final avgCarbs = daysWithMeals > 0 ? (totalCarbs / daysWithMeals).toDouble() : 0.0;
-    final periodDays =
-        end.difference(start).inDays <= 0 ? 1.0 : end.difference(start).inDays.toDouble();
+    final avgCalories =
+        daysWithMeals > 0 ? (totalCalories / daysWithMeals) : 0.0;
+    final avgProteins =
+        daysWithMeals > 0 ? (totalProteins / daysWithMeals) : 0.0;
+    final avgFats = daysWithMeals > 0 ? (totalFats / daysWithMeals) : 0.0;
+    final avgCarbs = daysWithMeals > 0 ? (totalCarbs / daysWithMeals) : 0.0;
+    final periodDays = end.difference(start).inDays <= 0
+        ? 1.0
+        : end.difference(start).inDays.toDouble();
     final sortedDays = calorieByDay.keys.toList()..sort();
     final spots = <FlSpot>[];
-    final labels = <String>[];
     for (final key in sortedDays) {
       final parts = key.split('-');
-      final date = DateTime(int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
+      final date =
+          DateTime(int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
       final x = date.difference(start).inDays.toDouble();
       spots.add(FlSpot(x, calorieByDay[key]!));
-      labels.add('${date.day}.${date.month.toString().padLeft(2, '0')}');
     }
     if (mounted) {
       setState(() {
@@ -159,7 +164,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
         _daysWithMeals = daysWithMeals;
         _daysWithinCalorieGoal = daysWithinGoal;
         _calorieSpots = spots;
-        _calorieLabels = labels;
         _calorieMaxDays = periodDays;
         _isLoading = false;
       });
@@ -204,10 +208,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     _buildSugarStatsCard(theme),
                     const SizedBox(height: 16),
                     SugarGraph(
-                      records: _sugarRecords,
-                      minRange: _sugarMin,
-                      maxRange: _sugarMax,
-                    ),
+                        records: _sugarRecords,
+                        minRange: _minSugarRange,
+                        maxRange: _maxSugarRange),
                     const SizedBox(height: 24),
                   ],
                   if (_daysWithMeals > 0) ...[
@@ -232,7 +235,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
                             const Text('Нет данных за выбранный период'),
                             const SizedBox(height: 8),
                             Text('Добавьте записи о сахаре и питании',
-                                style: TextStyle(color: theme.disabledColor)),
+                                style:
+                                    TextStyle(color: theme.disabledColor)),
                           ],
                         ),
                       ),
@@ -258,9 +262,10 @@ class _SummaryScreenState extends State<SummaryScreen> {
                 Text('Среднее', style: TextStyle(color: Colors.grey.shade600)),
                 Text(_avgSugar.toStringAsFixed(1),
                     style: TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                        color: _getSugarColor(_avgSugar))),
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      color: _getSugarColor(_avgSugar),
+                    )),
               ],
             ),
             const SizedBox(height: 12),
@@ -274,9 +279,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              '$_sugarInNormal из $_sugarTotal измерений в диапазоне ${_sugarMin.toStringAsFixed(1)}–${_sugarMax.toStringAsFixed(1)}',
-              style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
-            ),
+                '$_sugarInNormal из $_sugarTotal измерений в диапазоне ${_minSugarRange.toStringAsFixed(1)}–${_maxSugarRange.toStringAsFixed(1)}',
+                style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
           ],
         ),
       ),
@@ -311,8 +315,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
               children: [
                 _statColumn('Белки', _avgProteins.toStringAsFixed(1), Colors.red),
                 _statColumn('Жиры', _avgFats.toStringAsFixed(1), Colors.blue),
-                _statColumn('Углеводы', _avgCarbs.toStringAsFixed(1),
-                    Colors.brown),
+                _statColumn('Углеводы', _avgCarbs.toStringAsFixed(1), Colors.brown),
               ],
             ),
             const SizedBox(height: 12),
@@ -331,10 +334,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'Дней в цели (${_calorieMin.round()}–${_calorieMax.round()} ккал)',
-                  style: TextStyle(color: Colors.grey.shade600),
-                ),
+                Text('Дней в цели (${_calorieGoal.round()} ккал)',
+                    style: TextStyle(color: Colors.grey.shade600)),
                 Text('$goalPercent%',
                     style: TextStyle(
                         fontWeight: FontWeight.bold,
@@ -372,10 +373,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
                   sideTitles: SideTitles(
                     showTitles: true,
                     reservedSize: 40,
-                    getTitlesWidget: (value, meta) => Text(
-                      value.round().toString(),
-                      style: const TextStyle(fontSize: 10),
-                    ),
+                    getTitlesWidget: (value, meta) =>
+                        Text(value.round().toString(),
+                            style: const TextStyle(fontSize: 10)),
                   ),
                 ),
                 bottomTitles: AxisTitles(
@@ -438,8 +438,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(label,
-            style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
+        Text(label, style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
         const SizedBox(height: 4),
         Text(value,
             style: TextStyle(
@@ -449,8 +448,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
   }
 
   Color _getSugarColor(double value) {
-    if (value < _sugarMin) return Colors.blue;
-    if (value > _sugarMax) return Colors.red;
+    if (value < _minSugarRange) return Colors.blue;
+    if (value > _maxSugarRange) return Colors.red;
     return Colors.green;
   }
 }
