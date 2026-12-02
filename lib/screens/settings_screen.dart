@@ -324,6 +324,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         builder: (_) => const LogViewerScreen()),
                   ),
                 ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.sync_problem),
+                  title: const Text('Повторная синхронизация'),
+                  subtitle: const Text('Сбросить synced и отправить все данные на сервер'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final confirm = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Повторная синхронизация?'),
+                        content: const Text(
+                          'Все данные будут отправлены на сервер заново.\n\n'
+                          'Убедитесь, что сервер очищен и готов к приёму данных.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            child: const Text('Отмена'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('Сбросить и синхронизировать'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirm == true) {
+                      await DatabaseHelper.instance.resetAllSynced();
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Synced сброшен. Запустите синхронизацию.')),
+                      );
+                    }
+                  },
+                ),
               ],
             ),
           ),

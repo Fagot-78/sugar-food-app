@@ -322,9 +322,16 @@ class _AddMealScreenState extends State<AddMealScreen> {
         items: List<MealProductItem>.from(_items),
       );
       await _db.insertMealEntry(entry);
-      // Записываем использование каждого продукта
+      // Записываем использование каждого продукта с КБЖУ
       for (final item in _items) {
-        await _db.recordProductUsage(item.productName);
+        await _db.recordProductUsage(
+          item.productName,
+          kcal: item.calories100g,
+          proteins: item.proteins100g,
+          fats: item.fats100g,
+          carbs: item.carbs100g,
+          sugars: item.sugar100g,
+        );
       }
 
       if (context.mounted) {

@@ -39,7 +39,9 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   @override
   Widget? buildLeading(BuildContext context) {
-    return IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => close(context, null));
+    return IconButton(
+        icon: const Icon(Icons.arrow_back),
+        onPressed: () => close(context, null));
   }
 
   @override
@@ -59,57 +61,43 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       _searchNotifier.value = _loadRecentAndPopular();
       return _buildSearchView(context);
     }
-
     _debounce?.cancel();
     final currentQuery = query;
-
     if (_debouncedQuery != currentQuery) {
       _debouncedQuery = currentQuery;
       _searchNotifier.value = _searchProducts(currentQuery);
     }
-
     return _buildSearchView(context);
   }
 
   Future<SearchResult> _loadRecentAndPopular() async {
-    final recent = await _db.getRecentProducts(limit: 10);
-    final popular = await _db.getPopularProducts(limit: 10);
-
-    final recentProducts = recent.map((m) => FoodProduct(
-      name: m['product_name'] as String,
-      isManual: false,
-    )).toList();
-
-    final popularProducts = popular.map((m) => FoodProduct(
-      name: m['product_name'] as String,
-      isManual: false,
-    )).toList();
-
-    return SearchResult(
-      products: [],
-      recentProducts: recentProducts,
-      popularProducts: popularProducts,
-    );
+    List<FoodProduct> recent = [];
+    List<FoodProduct> popular = [];
+    try {
+      recent = await _db.getRecentProducts(limit: 10);
+    } catch (e) {
+      print('[Search] getRecentProducts error: $e');
+    }
+    try {
+      popular = await _db.getPopularProducts(limit: 10);
+    } catch (e) {
+      print('[Search] getPopularProducts error: $e');
+    }
+    print('[Search] recent=${recent.length} popular=${popular.length}');
+    return SearchResult(products: [], recentProducts: recent, popularProducts: popular);
   }
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
-
-    // 1. Локальная база продуктов
     try {
       final available = await _localService.isDbAvailable();
       if (available) {
-        final products = await _localService.searchProducts(query);
-        allProducts.addAll(products);
+        allProducts.addAll(await _localService.searchProducts(query));
       }
     } catch (_) {}
-
-    // 2. Ручные продукты из приложения
     try {
-      final manualProducts = await _db.searchManualProducts(query);
-      allProducts.addAll(manualProducts);
+      allProducts.addAll(await _db.searchManualProducts(query));
     } catch (_) {}
-
     return SearchResult(products: allProducts);
   }
 
@@ -126,22 +114,19 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
             if (snapshot.connectionState == ConnectionState.waiting) {
               return const Center(child: CircularProgressIndicator());
             }
+            if (snapshot.hasError) {
+              return Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text('Ошибка загрузки списков:\n${snapshot.error}',
+                      textAlign: TextAlign.center),
+                ),
+              );
+            }
             final result = snapshot.data;
-            if (result == null) {
-              return _buildEmptyView(context);
-            }
-            
-            // Если есть результаты поиска — показываем только их
-            if (result.products.isNotEmpty) {
-              return _buildResultsList(result.products);
-            }
-            
-            // Если запрос пустой — показываем recent/popular
-            if (_debouncedQuery.isEmpty) {
-              return _buildRecentAndPopular(context, result);
-            }
-            
-            // Если запрос есть, но ничего не найдено
+            if (result == null) return _buildEmptyView(context);
+            if (result.products.isNotEmpty) return _buildResultsList(result.products);
+            if (_debouncedQuery.isEmpty) return _buildRecentAndPopular(context, result);
             return _buildEmptyView(context);
           },
         );
@@ -152,51 +137,40 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   Widget _buildRecentAndPopular(BuildContext context, SearchResult result) {
     final recent = result.recentProducts;
     final popular = result.popularProducts;
-    
-    // Объединяем без дубликатов (по имени)
-    final seen = <String>{};
-    final combined = <FoodProduct>[];
-    
-    for (final p in recent) {
-      if (!seen.contains(p.name)) {
-        seen.add(p.name);
-        combined.add(p);
-      }
-    }
-    for (final p in popular) {
-      if (!seen.contains(p.name)) {
-        seen.add(p.name);
-        combined.add(p);
-      }
-    }
-
-    if (combined.isEmpty) {
-      return _buildEmptyView(context);
-    }
-
+    if (recent.isEmpty && popular.isEmpty) return _buildEmptyView(context);
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         if (recent.isNotEmpty) ...[
           Text('Последние', style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
-          ...recent.take(10).map((p) => _buildProductTile(context, p)),
+          ...recent.map((p) => _buildProductTile(context, p)),
           const SizedBox(height: 16),
         ],
         if (popular.isNotEmpty) ...[
           Text('Популярные', style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
-          ...popular.take(10).map((p) => _buildProductTile(context, p)),
+          ...popular.map((p) => _buildProductTile(context, p)),
         ],
       ],
     );
   }
 
   Widget _buildProductTile(BuildContext context, FoodProduct product) {
+    final kcal = product.calories100g;
+    final hasData = kcal != null && kcal > 0;
+    final sub = hasData
+        ? '${kcal.toStringAsFixed(0)} ккал · '
+            'Б${(product.proteins100g ?? 0).toStringAsFixed(1)} '
+            'Ж${(product.fats100g ?? 0).toStringAsFixed(1)} '
+            'У${(product.carbs100g ?? 0).toStringAsFixed(1)}'
+        : 'Нет данных КБЖУ';
     return ListTile(
       title: Text(product.name),
-      subtitle: product.isManual
-          ? Text('Ручной', style: TextStyle(color: Colors.deepPurple.shade400, fontSize: 12))
+      subtitle: Text(sub, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+      trailing: hasData
+          ? Text('${kcal.toStringAsFixed(0)}',
+              style: TextStyle(color: Colors.orange.shade700, fontSize: 12))
           : null,
       onTap: () => close(context, product),
     );
@@ -207,9 +181,10 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         const Icon(Icons.search_off, size: 64, color: Colors.grey),
         const SizedBox(height: 16),
-        const Text('Продукты не найдены локально'),
+        const Text('Списки пусты'),
         const SizedBox(height: 8),
-        const Text('Попробуйте другой запрос', style: TextStyle(color: Colors.grey)),
+        const Text('Добавьте продукты через поиск — они появятся здесь',
+            style: TextStyle(color: Colors.grey)),
       ]),
     );
   }
@@ -222,9 +197,11 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
         return ListTile(
           title: Text(product.name),
           subtitle: product.isManual
-              ? Text('Ручной', style: TextStyle(color: Colors.deepPurple.shade400, fontSize: 12))
+              ? Text('Ручной',
+                  style: TextStyle(color: Colors.deepPurple.shade400, fontSize: 12))
               : (product.brands != null && product.brands!.isNotEmpty
-                  ? Text(product.brands!, style: const TextStyle(color: Colors.grey, fontSize: 12))
+                  ? Text(product.brands!,
+                      style: const TextStyle(color: Colors.grey, fontSize: 12))
                   : null),
           trailing: Text('${product.calories100g?.toStringAsFixed(0) ?? "?"} ккал'),
           onTap: () => close(context, product),
