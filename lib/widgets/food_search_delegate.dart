@@ -70,30 +70,38 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     return _buildSearchView(context);
   }
 
+  FoodProduct _fromUsage(Map<String, dynamic> m) => FoodProduct(
+        name: m['product_name'] as String,
+        calories100g: (m['kcal'] as num?)?.toDouble(),
+        proteins100g: (m['proteins'] as num?)?.toDouble(),
+        fats100g: (m['fats'] as num?)?.toDouble(),
+        carbs100g: (m['carbs'] as num?)?.toDouble(),
+        sugar100g: (m['sugars'] as num?)?.toDouble(),
+        isManual: false,
+      );
+
   Future<SearchResult> _loadRecentAndPopular() async {
     List<FoodProduct> recent = [];
     List<FoodProduct> popular = [];
     try {
-      recent = await _db.getRecentProducts(limit: 10);
+      recent = (await _db.getRecentProducts(limit: 10)).map(_fromUsage).toList();
     } catch (e) {
       print('[Search] getRecentProducts error: $e');
     }
     try {
-      popular = await _db.getPopularProducts(limit: 10);
+      popular = (await _db.getPopularProducts(limit: 10)).map(_fromUsage).toList();
     } catch (e) {
       print('[Search] getPopularProducts error: $e');
     }
-    print('[Search] recent=${recent.length} popular=${popular.length}');
-    return SearchResult(products: [], recentProducts: recent, popularProducts: popular);
+    return SearchResult(
+        products: [], recentProducts: recent, popularProducts: popular);
   }
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
     try {
       final available = await _localService.isDbAvailable();
-      if (available) {
-        allProducts.addAll(await _localService.searchProducts(query));
-      }
+      if (available) allProducts.addAll(await _localService.searchProducts(query));
     } catch (_) {}
     try {
       allProducts.addAll(await _db.searchManualProducts(query));
@@ -167,7 +175,8 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
         : 'Нет данных КБЖУ';
     return ListTile(
       title: Text(product.name),
-      subtitle: Text(sub, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+      subtitle: Text(sub,
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
       trailing: hasData
           ? Text('${kcal.toStringAsFixed(0)}',
               style: TextStyle(color: Colors.orange.shade700, fontSize: 12))
@@ -198,12 +207,14 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
           title: Text(product.name),
           subtitle: product.isManual
               ? Text('Ручной',
-                  style: TextStyle(color: Colors.deepPurple.shade400, fontSize: 12))
+                  style: TextStyle(
+                      color: Colors.deepPurple.shade400, fontSize: 12))
               : (product.brands != null && product.brands!.isNotEmpty
                   ? Text(product.brands!,
                       style: const TextStyle(color: Colors.grey, fontSize: 12))
                   : null),
-          trailing: Text('${product.calories100g?.toStringAsFixed(0) ?? "?"} ккал'),
+          trailing:
+              Text('${product.calories100g?.toStringAsFixed(0) ?? "?"} ккал'),
           onTap: () => close(context, product),
         );
       },

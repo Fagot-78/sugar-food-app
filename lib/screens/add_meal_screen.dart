@@ -2,14 +2,13 @@ import 'package:flutter/material.dart';
 import '../models/meal_entry.dart';
 import '../database/database_helper.dart';
 import '../widgets/food_search_delegate.dart';
-import '../services/local_food_service.dart';
 import '../models/food_product.dart';
-import 'dart:async';
 
 class AddMealScreen extends StatefulWidget {
   final DateTime? initialDateTime;
   final MealEntry? editMeal;
   const AddMealScreen({super.key, this.initialDateTime, this.editMeal});
+
   @override
   State<AddMealScreen> createState() => _AddMealScreenState();
 }
@@ -49,7 +48,6 @@ class _AddMealScreenState extends State<AddMealScreen> {
     final totalProteins = _items.fold(0.0, (s, i) => s + i.proteins);
     final totalFats = _items.fold(0.0, (s, i) => s + i.fats);
     final totalCarbs = _items.fold(0.0, (s, i) => s + i.carbs);
-
     return Scaffold(
       appBar: AppBar(
         title: Text(_isEditing ? 'Редактировать приём пищи' : 'Добавить приём пищи'),
@@ -110,11 +108,8 @@ class _AddMealScreenState extends State<AddMealScreen> {
                         child: InkWell(
                           onTap: () => _editProductWeight(idx),
                           child: ListTile(
-                            title: Text(
-                              item.productName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                            title: Text(item.productName,
+                                maxLines: 1, overflow: TextOverflow.ellipsis),
                             subtitle: Text(
                               '${item.weightG.toStringAsFixed(0)} г · ${item.calories.toStringAsFixed(0)} ккал · Б${item.proteins.toStringAsFixed(1)} Ж${item.fats.toStringAsFixed(1)} У${item.carbs.toStringAsFixed(1)}',
                             ),
@@ -167,8 +162,9 @@ class _AddMealScreenState extends State<AddMealScreen> {
                 const SizedBox(width: 16),
                 Expanded(
                   child: FilledButton(
-                    onPressed:
-                        (_items.isEmpty || _isLoading) ? null : () => _save(context),
+                    onPressed: (_items.isEmpty || _isLoading)
+                        ? null
+                        : () => _save(context),
                     child: _isLoading
                         ? const SizedBox(
                             width: 20,
@@ -193,7 +189,8 @@ class _AddMealScreenState extends State<AddMealScreen> {
         Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
         const SizedBox(height: 2),
         Text(value,
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
+            style: TextStyle(
+                fontSize: 16, fontWeight: FontWeight.bold, color: color)),
       ],
     );
   }
@@ -207,13 +204,8 @@ class _AddMealScreenState extends State<AddMealScreen> {
     );
     if (picked != null) {
       setState(() {
-        _selectedDateTime = DateTime(
-          picked.year,
-          picked.month,
-          picked.day,
-          _selectedDateTime.hour,
-          _selectedDateTime.minute,
-        );
+        _selectedDateTime = DateTime(picked.year, picked.month, picked.day,
+            _selectedDateTime.hour, _selectedDateTime.minute);
       });
     }
   }
@@ -225,13 +217,10 @@ class _AddMealScreenState extends State<AddMealScreen> {
     );
     if (picked != null) {
       setState(() {
-        _selectedDateTime = DateTime(
-          _selectedDateTime.year,
-          _selectedDateTime.month,
-          _selectedDateTime.day,
-          picked.hour ?? _selectedDateTime.hour,
-          picked.minute ?? _selectedDateTime.minute,
-        );
+        _selectedDateTime = DateTime(_selectedDateTime.year,
+            _selectedDateTime.month, _selectedDateTime.day,
+            picked.hour ?? _selectedDateTime.hour,
+            picked.minute ?? _selectedDateTime.minute);
       });
     }
   }
@@ -264,15 +253,12 @@ class _AddMealScreenState extends State<AddMealScreen> {
     await _showWeightDialog(context, product);
   }
 
-  /// Открыть диалог изменения веса существующего продукта
   Future<void> _editProductWeight(int index) async {
     final item = _items[index];
     final newWeight = await showDialog<double>(
       context: context,
       builder: (_) => _WeightDialog(
-        productName: item.productName,
-        initialWeight: item.weightG,
-      ),
+          productName: item.productName, initialWeight: item.weightG),
     );
     if (newWeight != null && newWeight > 0 && newWeight != item.weightG) {
       setState(() {
@@ -289,10 +275,12 @@ class _AddMealScreenState extends State<AddMealScreen> {
     }
   }
 
-  Future<void> _showWeightDialog(BuildContext context, FoodProduct product) async {
+  Future<void> _showWeightDialog(
+      BuildContext context, FoodProduct product) async {
     final weight = await showDialog<double>(
       context: context,
-      builder: (_) => _WeightDialog(productName: product.name, initialWeight: 100.0),
+      builder: (_) =>
+          _WeightDialog(productName: product.name, initialWeight: 100.0),
     );
     if (weight != null && weight > 0) {
       setState(() {
@@ -315,14 +303,12 @@ class _AddMealScreenState extends State<AddMealScreen> {
       if (_isEditing && widget.editMeal != null) {
         await _db.deleteMealEntry(widget.editMeal!.id!);
       }
-
       final entry = MealEntry(
         dateTime: _selectedDateTime,
         mealType: _mealType,
         items: List<MealProductItem>.from(_items),
       );
       await _db.insertMealEntry(entry);
-      // Записываем использование каждого продукта с КБЖУ
       for (final item in _items) {
         await _db.recordProductUsage(
           item.productName,
@@ -333,12 +319,11 @@ class _AddMealScreenState extends State<AddMealScreen> {
           sugars: item.sugar100g,
         );
       }
-
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-              content:
-                  Text(_isEditing ? 'Приём пищи обновлён' : 'Приём пищи сохранён')),
+              content: Text(
+                  _isEditing ? 'Приём пищи обновлён' : 'Приём пищи сохранён')),
         );
         Navigator.pop(context, true);
       }
@@ -359,35 +344,106 @@ class _WeightDialog extends StatefulWidget {
   final String productName;
   final double initialWeight;
   const _WeightDialog({required this.productName, required this.initialWeight});
+
   @override
   State<_WeightDialog> createState() => _WeightDialogState();
 }
 
 class _WeightDialogState extends State<_WeightDialog> {
   late TextEditingController _c;
+  double _currentWeight = 0;
+
   @override
   void initState() {
     super.initState();
-    _c = TextEditingController(text: widget.initialWeight.toStringAsFixed(0));
+    _currentWeight = widget.initialWeight;
+    _c = TextEditingController(text: _currentWeight.toStringAsFixed(0));
+    _c.addListener(() {
+      final v = double.tryParse(_c.text);
+      if (v != null && v >= 0) _currentWeight = v;
+    });
   }
+
   @override
   void dispose() {
     _c.dispose();
     super.dispose();
   }
+
+  void _adjust(double delta) {
+    final newValue = (_currentWeight + delta).clamp(0.0, 99999.0);
+    _currentWeight = newValue;
+    _c.text = newValue.toStringAsFixed(0);
+  }
+
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: Text(widget.productName),
-        content: TextField(
-          controller: _c,
-          keyboardType: TextInputType.numberWithOptions(decimal: true),
-          decoration:
-              const InputDecoration(labelText: 'Вес порции', suffixText: 'г'),
+        title: Text(widget.productName, textAlign: TextAlign.center),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Material(
+                  color: Theme.of(context).colorScheme.primaryContainer,
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    icon: const Icon(Icons.remove, size: 28),
+                    onPressed: () => _adjust(-100),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                SizedBox(
+                  width: 120,
+                  child: TextField(
+                    controller: _c,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        fontSize: 24, fontWeight: FontWeight.bold),
+                    keyboardType: TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'Вес',
+                      suffixText: 'г',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Material(
+                  color: Theme.of(context).colorScheme.primaryContainer,
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    icon: const Icon(Icons.add, size: 28),
+                    onPressed: () => _adjust(100),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                TextButton.icon(
+                  onPressed: () => _adjust(-50),
+                  icon: const Icon(Icons.remove, size: 16),
+                  label: const Text('50 г'),
+                ),
+                const SizedBox(width: 8),
+                TextButton.icon(
+                  onPressed: () => _adjust(50),
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('50 г'),
+                ),
+              ],
+            ),
+          ],
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Отмена')),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Отмена'),
+          ),
           FilledButton(
             onPressed: () {
               final v = double.tryParse(_c.text);
@@ -467,5 +523,6 @@ class _ManualProductDialogWidget extends StatelessWidget {
       ],
     );
   }
+
   static double? _p(String s) => s.isEmpty ? null : double.tryParse(s);
 }

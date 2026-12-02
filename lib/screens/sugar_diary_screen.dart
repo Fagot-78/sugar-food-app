@@ -1,6 +1,7 @@
 import '../utils/app_logger.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/sugar_record.dart';
 import '../database/database_helper.dart';
 import '../widgets/sugar_graph.dart';
@@ -15,19 +16,31 @@ class SugarDiaryScreen extends StatefulWidget {
 class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
   List<SugarRecord> _allRecords = [];
-  DateTimeRange _range = DateTimeRange(
-    start: DateTime.now().subtract(const Duration(days: 7)),
-    end: DateTime.now(),
-  );
+  late DateTimeRange _range;
   bool _isLoading = true;
-
-  static const double _minNormal = 4.0;
-  static const double _maxNormal = 7.0;
+  double _minNormal = 4.0;
+  double _maxNormal = 7.0;
 
   @override
   void initState() {
     super.initState();
-    _loadRecords();
+    final now = DateTime.now();
+    _range = DateTimeRange(
+      start: now.subtract(const Duration(days: 7)),
+      end: DateTime(now.year, now.month, now.day, 23, 59, 59),
+    );
+    _loadSettingsAndRecords();
+  }
+
+  Future<void> _loadSettingsAndRecords() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      setState(() {
+        _minNormal = prefs.getDouble('min_sugar') ?? 4.0;
+        _maxNormal = prefs.getDouble('max_sugar') ?? 7.0;
+      });
+    } catch (_) {}
+    await _loadRecords();
   }
 
   Future<void> _loadRecords() async {
@@ -72,7 +85,13 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
       initialDateRange: _range,
     );
     if (picked != null) {
-      setState(() => _range = picked);
+      setState(() {
+        _range = DateTimeRange(
+          start: picked.start,
+          end: DateTime(picked.end.year, picked.end.month, picked.end.day,
+              23, 59, 59),
+        );
+      });
     }
   }
 
@@ -81,11 +100,8 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
     final theme = Theme.of(context);
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-
     final filtered = _filtered;
-    // _allRecords уже DESC => filtered тоже DESC => first = самое свежее
     final lastRecord = filtered.isNotEmpty ? filtered.first : null;
-
     final dateSet = <String>{};
     for (final r in filtered) dateSet.add(_dateKey(r.dateTime));
     final sortedDates = dateSet.toList()..sort((a, b) => b.compareTo(a));
@@ -117,13 +133,16 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
-              onRefresh: _loadRecords,
+              onRefresh: _loadSettingsAndRecords,
               child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
                   if (lastRecord != null) _buildLastValueCard(theme, lastRecord),
                   const SizedBox(height: 16),
-                  SugarGraph(records: filtered),
+                  SugarGraph(
+                      records: filtered,
+                      minRange: _minNormal,
+                      maxRange: _maxNormal),
                   const SizedBox(height: 24),
                   if (filtered.isEmpty)
                     Center(
@@ -132,7 +151,8 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.inbox, size: 48, color: theme.disabledColor),
+                            Icon(Icons.inbox,
+                                size: 48, color: theme.disabledColor),
                             const SizedBox(height: 16),
                             const Text('Нет записей за выбранный период'),
                             const SizedBox(height: 8),
@@ -149,7 +169,6 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
                           int.parse(parts[1]), int.parse(parts[2]));
                       final dayRecords = _recordsOn(date);
                       final isToday = key == _dateKey(today);
-
                       return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -158,7 +177,8 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
                             child: Text(
                               isToday
                                   ? 'Сегодня ${DateFormat('dd.MM.yyyy').format(date)}'
-                                  : DateFormat('dd.MM.yyyy EEEE').format(date),
+                                  : DateFormat('dd.MM.yyyy EEEE', 'ru')
+                                      .format(date),
                               style: theme.textTheme.titleMedium?.copyWith(
                                 fontWeight: FontWeight.bold,
                                 color: isToday
@@ -215,9 +235,8 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
             const SizedBox(height: 4),
             Text(
               '${DateFormat('dd.MM.yyyy HH:mm').format(record.dateTime)} · ${_contextLabel(record.context)}',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.disabledColor,
-              ),
+              style: theme.textTheme.bodyMedium
+                  ?.copyWith(color: theme.disabledColor),
             ),
             if (record.note != null && record.note!.isNotEmpty)
               Padding(
@@ -233,7 +252,6 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
   Widget _buildRecordCard(ThemeData theme, SugarRecord record) {
     final status = _status(record.value);
     final time = DateFormat('HH:mm').format(record.dateTime);
-
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: InkWell(
@@ -246,7 +264,8 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
                 width: 4,
                 height: 44,
                 decoration: BoxDecoration(
-                    color: status.color, borderRadius: BorderRadius.circular(2)),
+                    color: status.color,
+                    borderRadius: BorderRadius.circular(2)),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -322,22 +341,15 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
   }
 
   Future<void> _showAddDialog(BuildContext context) async {
-    await AppLogger.log('Открываю диалог добавления записи');
     final record = await showDialog<SugarRecord>(
       context: context,
       builder: (ctx) => _SugarRecordDialog(),
     );
-    await AppLogger.log('Результат диалога: \$record', level: record != null ? 'SUCCESS' : 'WARN');
     if (record != null) {
       try {
-        await AppLogger.log('Вставляю запись: \$record');
-        final id = await _db.insertSugarRecord(record);
-        await AppLogger.log('Запись вставлена с id=\$id', level: 'SUCCESS');
-        await AppLogger.log('Вызываю _loadRecords()');
+        await _db.insertSugarRecord(record);
         await _loadRecords();
-        await AppLogger.log('_loadRecords завершён', level: 'SUCCESS');
       } catch (e) {
-        await AppLogger.log('Ошибка вставки: \$e', level: 'ERROR');
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text('Ошибка сохранения: $e')),
@@ -355,7 +367,7 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
     if (updated != null) {
       try {
         await _db.updateSugarRecord(updated);
-        _loadRecords();
+        await _loadRecords();
       } catch (e) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -389,7 +401,7 @@ class _SugarDiaryScreenState extends State<SugarDiaryScreen> {
     );
     if (confirmed == true) {
       await _db.deleteSugarRecord(record.id!);
-      _loadRecords();
+      await _loadRecords();
     }
   }
 }
@@ -415,7 +427,6 @@ class _SugarRecordDialogState extends State<_SugarRecordDialog> {
   late DateTime _selectedDate;
   late TimeOfDay _selectedTime;
   late String _selectedContext;
-
   final _contexts = [
     ('fasting', 'Натощак'),
     ('before_meal', 'До еды'),
@@ -476,9 +487,7 @@ class _SugarRecordDialogState extends State<_SugarRecordDialog> {
                 decoration: const InputDecoration(labelText: 'Контекст'),
                 items: _contexts
                     .map((c) => DropdownMenuItem(
-                          value: c.$1,
-                          child: Text(c.$2),
-                        ))
+                        value: c.$1, child: Text(c.$2)))
                     .toList(),
                 onChanged: (v) => setState(() => _selectedContext = v!),
               ),
@@ -492,7 +501,8 @@ class _SugarRecordDialogState extends State<_SugarRecordDialog> {
                     context: context,
                     initialDate: _selectedDate,
                     firstDate: DateTime(2020),
-                    lastDate: DateTime.now().add(const Duration(days: 1)),
+                    lastDate:
+                        DateTime.now().add(const Duration(days: 1)),
                   );
                   if (date != null) setState(() => _selectedDate = date);
                 },
@@ -526,9 +536,7 @@ class _SugarRecordDialogState extends State<_SugarRecordDialog> {
         ),
         FilledButton(
           onPressed: () {
-            print('SugarRecordDialog: нажата кнопка');
             if (_formKey.currentState!.validate()) {
-              print('SugarRecordDialog: форма валидна');
               try {
                 final dateTime = DateTime(
                   _selectedDate.year,
@@ -546,16 +554,12 @@ class _SugarRecordDialogState extends State<_SugarRecordDialog> {
                   note:
                       _noteController.text.isEmpty ? null : _noteController.text,
                 );
-                print('SugarRecordDialog: создаю запись \$record');
                 Navigator.pop(context, record);
               } catch (e) {
-                print('SugarRecordDialog: ошибка создания: \$e');
                 ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Ошибка: \$e')),
+                  SnackBar(content: Text('Ошибка: $e')),
                 );
               }
-            } else {
-              print('SugarRecordDialog: форма не валидна');
             }
           },
           child: Text(isEdit ? 'Сохранить' : 'Добавить'),

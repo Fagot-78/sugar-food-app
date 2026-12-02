@@ -25,7 +25,8 @@ class DatabaseHelper {
   Future<Database> _initDatabase() async {
     final dbPath = await getDatabasesPath();
     final path = join(dbPath, _dbName);
-    return openDatabase(path, version: 12, onCreate: _onCreate, onUpgrade: _onUpgrade);
+    return openDatabase(path,
+        version: 13, onCreate: _onCreate, onUpgrade: _onUpgrade);
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -35,6 +36,7 @@ class DatabaseHelper {
     await _createMealTables(db);
     await _createManualProductTable(db);
     await _createProductUsageTable(db);
+    await _createDeletedItemsTable(db);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -66,7 +68,6 @@ class DatabaseHelper {
       try { await db.execute('ALTER TABLE meal_products ADD COLUMN server_id INTEGER'); } catch (_) {}
       try { await db.execute('ALTER TABLE food_entries ADD COLUMN server_id INTEGER'); } catch (_) {}
     }
-    // Миграция 11 -> 12: КБЖУ в product_usage
     if (oldVersion < 12) {
       try { await db.execute('ALTER TABLE product_usage ADD COLUMN kcal REAL'); } catch (_) {}
       try { await db.execute('ALTER TABLE product_usage ADD COLUMN proteins REAL'); } catch (_) {}
@@ -74,19 +75,17 @@ class DatabaseHelper {
       try { await db.execute('ALTER TABLE product_usage ADD COLUMN carbs REAL'); } catch (_) {}
       try { await db.execute('ALTER TABLE product_usage ADD COLUMN sugars REAL'); } catch (_) {}
     }
+    if (oldVersion < 13) await _createDeletedItemsTable(db);
   }
 
   Future<void> _createSugarTable(Database db) async {
     await db.execute(
       'CREATE TABLE IF NOT EXISTS sugar_records ('
       'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-      'date_time TEXT NOT NULL, '
-      'value REAL NOT NULL, '
+      'date_time TEXT NOT NULL, value REAL NOT NULL, '
       'unit TEXT NOT NULL DEFAULT "mmol/L", '
-      'context TEXT NOT NULL DEFAULT "fasting", '
-      'note TEXT, '
-      'updated_at TEXT, '
-      'synced INTEGER DEFAULT 0, '
+      'context TEXT NOT NULL DEFAULT "fasting", note TEXT, '
+      'updated_at TEXT, synced INTEGER DEFAULT 0, '
       'created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
@@ -98,35 +97,23 @@ class DatabaseHelper {
   Future<void> _createFoodEntriesTable(Database db) async {
     await db.execute(
       'CREATE TABLE IF NOT EXISTS food_entries ('
-      'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-      'date_time TEXT NOT NULL, '
-      'product_json TEXT NOT NULL, '
-      'grams REAL NOT NULL, '
-      'updated_at TEXT, '
-      'synced INTEGER DEFAULT 0, '
-      'server_id INTEGER)');
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, date_time TEXT NOT NULL, '
+      'product_json TEXT NOT NULL, grams REAL NOT NULL, updated_at TEXT, '
+      'synced INTEGER DEFAULT 0, server_id INTEGER)');
   }
 
   Future<void> _createMealTables(Database db) async {
     await db.execute(
       'CREATE TABLE IF NOT EXISTS meal_entries ('
-      'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-      'date TEXT NOT NULL, '
-      'meal_type TEXT NOT NULL, '
-      'created_at TEXT DEFAULT CURRENT_TIMESTAMP, '
-      'updated_at TEXT, '
-      'synced INTEGER DEFAULT 0, '
-      'server_id INTEGER)');
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, '
+      'meal_type TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, '
+      'updated_at TEXT, synced INTEGER DEFAULT 0, server_id INTEGER)');
     await db.execute(
       'CREATE TABLE IF NOT EXISTS meal_products ('
-      'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-      'meal_id INTEGER NOT NULL, '
-      'product_name TEXT NOT NULL, '
-      'weight_g REAL NOT NULL, '
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, meal_id INTEGER NOT NULL, '
+      'product_name TEXT NOT NULL, weight_g REAL NOT NULL, '
       'kcal REAL, proteins REAL, fats REAL, carbs REAL, sugars REAL, '
-      'updated_at TEXT, '
-      'synced INTEGER DEFAULT 0, '
-      'server_id INTEGER, '
+      'updated_at TEXT, synced INTEGER DEFAULT 0, server_id INTEGER, '
       'FOREIGN KEY (meal_id) REFERENCES meal_entries(id) ON DELETE CASCADE)');
   }
 
@@ -138,14 +125,29 @@ class DatabaseHelper {
   Future<void> _createProductUsageTable(Database db) async {
     await db.execute(
       'CREATE TABLE IF NOT EXISTS product_usage ('
-      'product_name TEXT PRIMARY KEY, '
-      'use_count INTEGER DEFAULT 1, '
-      'last_used_at TEXT NOT NULL, '
-      'kcal REAL, '
-      'proteins REAL, '
-      'fats REAL, '
-      'carbs REAL, '
-      'sugars REAL)');
+      'product_name TEXT PRIMARY KEY, use_count INTEGER DEFAULT 1, '
+      'last_used_at TEXT NOT NULL, kcal REAL, proteins REAL, fats REAL, '
+      'carbs REAL, sugars REAL)');
+  }
+
+  Future<void> _createDeletedItemsTable(Database db) async {
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS deleted_items ('
+      'kind TEXT NOT NULL, ref_id INTEGER NOT NULL, '
+      'PRIMARY KEY (kind, ref_id))');
+  }
+
+  Future<void> _markDeleted(String kind, int id) async {
+    final db = await database;
+    await db.insert('deleted_items', {'kind': kind, 'ref_id': id},
+        conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<bool> _isDeleted(String kind, int id) async {
+    final db = await database;
+    final r = await db.query('deleted_items',
+        where: 'kind = ? AND ref_id = ?', whereArgs: [kind, id]);
+    return r.isNotEmpty;
   }
 
   // ---- Product Usage (с кэшированием КБЖУ) ----
@@ -184,47 +186,14 @@ class DatabaseHelper {
     }
   }
 
-  // Возвращают FoodProduct с КБЖУ прямо из product_usage — БЕЗ тяжёлых запросов к products.db
-  Future<List<FoodProduct>> getRecentProducts({int limit = 10}) async {
+  Future<List<Map<String, dynamic>>> getRecentProducts({int limit = 10}) async {
     final db = await database;
-    final rows = await db.query('product_usage',
-        orderBy: 'last_used_at DESC', limit: limit);
-    return rows.map((m) => FoodProduct(
-      name: m['product_name'] as String,
-      calories100g: (m['kcal'] as num?)?.toDouble(),
-      proteins100g: (m['proteins'] as num?)?.toDouble(),
-      fats100g: (m['fats'] as num?)?.toDouble(),
-      carbs100g: (m['carbs'] as num?)?.toDouble(),
-      sugar100g: (m['sugars'] as num?)?.toDouble(),
-      isManual: false,
-    )).toList();
+    return db.query('product_usage', orderBy: 'last_used_at DESC', limit: limit);
   }
 
-  Future<List<FoodProduct>> getPopularProducts({int limit = 10}) async {
+  Future<List<Map<String, dynamic>>> getPopularProducts({int limit = 10}) async {
     final db = await database;
-    final rows = await db.query('product_usage',
-        orderBy: 'use_count DESC', limit: limit);
-    return rows.map((m) => FoodProduct(
-      name: m['product_name'] as String,
-      calories100g: (m['kcal'] as num?)?.toDouble(),
-      proteins100g: (m['proteins'] as num?)?.toDouble(),
-      fats100g: (m['fats'] as num?)?.toDouble(),
-      carbs100g: (m['carbs'] as num?)?.toDouble(),
-      sugar100g: (m['sugars'] as num?)?.toDouble(),
-      isManual: false,
-    )).toList();
-  }
-
-  // Сырые строки для диагностики (имя + счётчик + дата + ккал)
-  Future<List<Map<String, dynamic>>> getProductUsageRaw({int limit = 10, String orderBy = 'last_used_at DESC'}) async {
-    final db = await database;
-    return db.query('product_usage', orderBy: orderBy, limit: limit);
-  }
-
-  Future<int> getProductUsageCount() async {
-    final db = await database;
-    final r = await db.rawQuery('SELECT COUNT(*) AS c FROM product_usage');
-    return (r.first['c'] as int?) ?? 0;
+    return db.query('product_usage', orderBy: 'use_count DESC', limit: limit);
   }
 
   // ---- Manual Products ----
@@ -320,10 +289,12 @@ class DatabaseHelper {
 
   Future<List<MealEntry>> getMealsByDate(String date) async {
     final db = await database;
-    final meals = await db.query('meal_entries', where: 'date LIKE ?', whereArgs: ['$date%']);
+    final meals = await db.query('meal_entries',
+        where: 'date LIKE ?', whereArgs: ['$date%']);
     final result = <MealEntry>[];
     for (final meal in meals) {
-      final products = await db.query('meal_products', where: 'meal_id = ?', whereArgs: [meal['id']]);
+      final products = await db.query('meal_products',
+          where: 'meal_id = ?', whereArgs: [meal['id']]);
       result.add(MealEntry(
         id: meal['id'] as int?,
         dateTime: DateTime.parse(meal['date'] as String),
@@ -343,7 +314,8 @@ class DatabaseHelper {
   }
 
   Future<List<MealEntry>> getMealEntriesForDate(DateTime date) async {
-    final formatted = '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+    final formatted =
+        '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
     return getMealsByDate(formatted);
   }
 
@@ -352,7 +324,8 @@ class DatabaseHelper {
     final meals = await db.query('meal_entries', orderBy: 'date DESC');
     final result = <MealEntry>[];
     for (final meal in meals) {
-      final products = await db.query('meal_products', where: 'meal_id = ?', whereArgs: [meal['id']]);
+      final products = await db.query('meal_products',
+          where: 'meal_id = ?', whereArgs: [meal['id']]);
       result.add(MealEntry(
         id: meal['id'] as int?,
         dateTime: DateTime.parse(meal['date'] as String),
@@ -373,6 +346,7 @@ class DatabaseHelper {
 
   Future<void> deleteMealEntry(int id) async {
     final db = await database;
+    await _markDeleted('meal', id);
     await db.delete('meal_products', where: 'meal_id = ?', whereArgs: [id]);
     await db.delete('meal_entries', where: 'id = ?', whereArgs: [id]);
   }
@@ -387,11 +361,6 @@ class DatabaseHelper {
       return id;
     } catch (e) {
       await AppLogger.log('insertSugarRecord ошибка: $e', level: 'ERROR');
-      try {
-        final dir = await getApplicationDocumentsDirectory();
-        final logFile = File('${dir.path}/error_log.txt');
-        await logFile.writeAsString('${DateTime.now().toIso8601String()}: insertSugarRecord error: $e\n', mode: FileMode.append);
-      } catch (_) {}
       rethrow;
     }
   }
@@ -400,7 +369,8 @@ class DatabaseHelper {
     final db = await database;
     List<Map<String, dynamic>> maps;
     if (date != null) {
-      maps = await db.query('sugar_records', where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
+      maps = await db.query('sugar_records',
+          where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
     } else {
       maps = await db.query('sugar_records', orderBy: 'date_time DESC');
     }
@@ -409,18 +379,21 @@ class DatabaseHelper {
 
   Future<int> updateSugarRecord(SugarRecord record) async {
     final db = await database;
-    return await db.update('sugar_records', record.toMap(), where: 'id = ?', whereArgs: [record.id]);
+    return await db.update('sugar_records', record.toMap(),
+        where: 'id = ?', whereArgs: [record.id]);
   }
 
   Future<int> deleteSugarRecord(int id) async {
     final db = await database;
+    await _markDeleted('sugar', id);
     return db.delete('sugar_records', where: 'id = ?', whereArgs: [id]);
   }
 
   // ---- Meal Entries Sync ----
   Future<List<Map<String, dynamic>>> getAllUnsyncedMealEntries() async {
     final db = await database;
-    return await db.query('meal_entries', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    return await db.query('meal_entries',
+        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
   }
 
   Future<void> markMealEntrySynced(int id, {int? serverId}) async {
@@ -437,7 +410,8 @@ class DatabaseHelper {
 
   Future<List<Map<String, dynamic>>> getAllUnsyncedMealProducts() async {
     final db = await database;
-    return await db.query('meal_products', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    return await db.query('meal_products',
+        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
   }
 
   Future<void> markMealProductSynced(int id, {int? serverId}) async {
@@ -447,35 +421,50 @@ class DatabaseHelper {
     await db.update('meal_products', values, where: 'id = ?', whereArgs: [id]);
   }
 
-  Future<void> upsertMealEntryFromServer(Map<String, dynamic> data, {String? myDeviceId}) async {
+  Future<void> upsertMealEntryFromServer(Map<String, dynamic> data,
+      {String? myDeviceId}) async {
     final db = await database;
     final serverId = data['id'] as int?;
     final localId = data['local_id'] as int?;
     final deviceId = data['device_id'] as String?;
+    if (serverId != null && await _isDeleted('meal', serverId)) return;
     if (serverId != null) {
-      final byServer = await db.query('meal_entries', where: 'server_id = ?', whereArgs: [serverId]);
+      final byServer = await db.query('meal_entries',
+          where: 'server_id = ?', whereArgs: [serverId]);
       if (byServer.isNotEmpty) {
         await db.update('meal_entries', {
-          'date': data['date'], 'meal_type': data['meal_type'],
-          'created_at': data['created_at'], 'updated_at': data['updated_at'], 'synced': 1,
+          'date': data['date'],
+          'meal_type': data['meal_type'],
+          'created_at': data['created_at'],
+          'updated_at': data['updated_at'],
+          'synced': 1,
         }, where: 'id = ?', whereArgs: [byServer.first['id']]);
         return;
       }
     }
-    if (localId != null && myDeviceId != null && deviceId == myDeviceId && serverId != null) {
-      final byLocal = await db.query('meal_entries', where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
+    if (localId != null && myDeviceId != null && deviceId == myDeviceId &&
+        serverId != null) {
+      final byLocal = await db.query('meal_entries',
+          where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
       if (byLocal.isNotEmpty) {
-        await db.update('meal_entries', {'server_id': serverId, 'updated_at': data['updated_at'], 'synced': 1}, where: 'id = ?', whereArgs: [localId]);
+        await db.update('meal_entries',
+            {'server_id': serverId, 'updated_at': data['updated_at'], 'synced': 1},
+            where: 'id = ?', whereArgs: [localId]);
         return;
       }
     }
     await db.insert('meal_entries', {
-      'date': data['date'], 'meal_type': data['meal_type'], 'created_at': data['created_at'],
-      'updated_at': data['updated_at'], 'synced': 1, 'server_id': serverId,
+      'date': data['date'],
+      'meal_type': data['meal_type'],
+      'created_at': data['created_at'],
+      'updated_at': data['updated_at'],
+      'synced': 1,
+      'server_id': serverId,
     });
   }
 
-  Future<void> upsertMealProductFromServer(Map<String, dynamic> data, {String? myDeviceId}) async {
+  Future<void> upsertMealProductFromServer(Map<String, dynamic> data,
+      {String? myDeviceId}) async {
     final db = await database;
     final serverId = data['id'] as int?;
     final localId = data['local_id'] as int?;
@@ -483,26 +472,39 @@ class DatabaseHelper {
     final mealServerId = data['meal_id'] as int?;
     int? localMealId;
     if (mealServerId != null) {
-      final meal = await db.query('meal_entries', where: 'server_id = ?', whereArgs: [mealServerId]);
+      final meal = await db.query('meal_entries',
+          where: 'server_id = ?', whereArgs: [mealServerId]);
       if (meal.isNotEmpty) localMealId = meal.first['id'] as int;
     }
     if (localMealId == null) return;
     final row = {
-      'meal_id': localMealId, 'product_name': data['product_name'], 'weight_g': data['weight_g'],
-      'kcal': data['kcal'], 'proteins': data['proteins'], 'fats': data['fats'],
-      'carbs': data['carbs'], 'sugars': data['sugars'], 'updated_at': data['updated_at'], 'synced': 1,
+      'meal_id': localMealId,
+      'product_name': data['product_name'],
+      'weight_g': data['weight_g'],
+      'kcal': data['kcal'],
+      'proteins': data['proteins'],
+      'fats': data['fats'],
+      'carbs': data['carbs'],
+      'sugars': data['sugars'],
+      'updated_at': data['updated_at'],
+      'synced': 1,
     };
     if (serverId != null) {
-      final byServer = await db.query('meal_products', where: 'server_id = ?', whereArgs: [serverId]);
+      final byServer = await db.query('meal_products',
+          where: 'server_id = ?', whereArgs: [serverId]);
       if (byServer.isNotEmpty) {
-        await db.update('meal_products', {...row, 'server_id': serverId}, where: 'id = ?', whereArgs: [byServer.first['id']]);
+        await db.update('meal_products', {...row, 'server_id': serverId},
+            where: 'id = ?', whereArgs: [byServer.first['id']]);
         return;
       }
     }
-    if (localId != null && myDeviceId != null && deviceId == myDeviceId && serverId != null) {
-      final byLocal = await db.query('meal_products', where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
+    if (localId != null && myDeviceId != null && deviceId == myDeviceId &&
+        serverId != null) {
+      final byLocal = await db.query('meal_products',
+          where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
       if (byLocal.isNotEmpty) {
-        await db.update('meal_products', {...row, 'server_id': serverId}, where: 'id = ?', whereArgs: [localId]);
+        await db.update('meal_products', {...row, 'server_id': serverId},
+            where: 'id = ?', whereArgs: [localId]);
         return;
       }
     }
@@ -556,7 +558,8 @@ class DatabaseHelper {
 
   Future<SugarRecord?> getLastSugarRecord() async {
     final db = await database;
-    final maps = await db.query('sugar_records', orderBy: 'date_time DESC', limit: 1);
+    final maps = await db.query('sugar_records',
+        orderBy: 'date_time DESC', limit: 1);
     if (maps.isEmpty) return null;
     return SugarRecord.fromMap(maps.first);
   }
@@ -564,7 +567,8 @@ class DatabaseHelper {
   // ---- Sync methods ----
   Future<List<SugarRecord>> getAllUnsyncedSugarRecords() async {
     final db = await database;
-    final maps = await db.query('sugar_records', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    final maps = await db.query('sugar_records',
+        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
     return maps.map((m) => SugarRecord.fromMap(m)).toList();
   }
 
@@ -575,7 +579,8 @@ class DatabaseHelper {
 
   Future<List<FoodEntry>> getAllUnsyncedFoodEntries() async {
     final db = await database;
-    final maps = await db.query('food_entries', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    final maps = await db.query('food_entries',
+        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
     return maps.map((m) => FoodEntry.fromMap(m)).toList();
   }
 
@@ -594,9 +599,11 @@ class DatabaseHelper {
     final filtered = Map<String, dynamic>.from(data);
     filtered.remove('device_id');
     filtered.remove('local_id');
-    final id = filtered['id'];
+    final id = filtered['id'] as int?;
+    if (id != null && await _isDeleted('sugar', id)) return;
     if (id != null) {
-      final existing = await db.query('sugar_records', where: 'id = ?', whereArgs: [id]);
+      final existing = await db.query('sugar_records',
+          where: 'id = ?', whereArgs: [id]);
       if (existing.isNotEmpty) {
         await db.update('sugar_records', filtered, where: 'id = ?', whereArgs: [id]);
         return;
@@ -615,7 +622,8 @@ class DatabaseHelper {
     final db = await database;
     List<Map<String, dynamic>> maps;
     if (date != null) {
-      maps = await db.query('food_entries', where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
+      maps = await db.query('food_entries',
+          where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
     } else {
       maps = await db.query('food_entries', orderBy: 'date_time DESC');
     }
@@ -624,6 +632,7 @@ class DatabaseHelper {
 
   Future<int> deleteFoodEntry(int id) async {
     final db = await database;
+    await _markDeleted('food', id);
     return db.delete('food_entries', where: 'id = ?', whereArgs: [id]);
   }
 
@@ -634,10 +643,13 @@ class DatabaseHelper {
     filtered.remove('local_id');
     filtered['synced'] = 1;
     final serverId = filtered['id'] as int?;
+    if (serverId != null && await _isDeleted('food', serverId)) return;
     if (serverId != null) {
-      final existing = await db.query('food_entries', where: 'server_id = ?', whereArgs: [serverId]);
+      final existing = await db.query('food_entries',
+          where: 'server_id = ?', whereArgs: [serverId]);
       if (existing.isNotEmpty) {
-        await db.update('food_entries', {...filtered, 'server_id': serverId}, where: 'id = ?', whereArgs: [existing.first['id']]);
+        await db.update('food_entries', {...filtered, 'server_id': serverId},
+            where: 'id = ?', whereArgs: [existing.first['id']]);
         return;
       }
       filtered['server_id'] = serverId;

@@ -1,49 +1,45 @@
 import 'package:flutter/material.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'screens/sugar_diary_screen.dart';
 import 'screens/food_screen.dart';
 import 'screens/summary_screen.dart';
 import 'screens/settings_screen.dart';
 import 'services/sync_service.dart';
 import 'config.dart';
+import 'utils/theme_manager.dart';
 
-void main() {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await initializeDateFormatting('ru', null);
+  await ThemeManager.instance.load();
   runApp(const SugarFoodApp());
 }
 
-class SugarFoodApp extends StatefulWidget {
+class SugarFoodApp extends StatelessWidget {
   const SugarFoodApp({super.key});
 
   @override
-  State<SugarFoodApp> createState() => _SugarFoodAppState();
-}
-
-class _SugarFoodAppState extends State<SugarFoodApp> {
-  ThemeMode _themeMode = ThemeMode.system;
-
-  void _toggleTheme(bool isDark) {
-    setState(() {
-      _themeMode = isDark ? ThemeMode.dark : ThemeMode.light;
-    });
-  }
-
-  @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Дневник сахара и питания',
-      debugShowCheckedModeBanner: false,
-      themeMode: _themeMode,
-      theme: ThemeData(
-        colorSchemeSeed: Colors.teal,
-        useMaterial3: true,
-        brightness: Brightness.light,
-      ),
-      darkTheme: ThemeData(
-        colorSchemeSeed: Colors.teal,
-        useMaterial3: true,
-        brightness: Brightness.dark,
-      ),
-      home: const MainTabsScreen(),
+    return ListenableBuilder(
+      listenable: ThemeManager.instance,
+      builder: (context, _) {
+        return MaterialApp(
+          title: 'Дневник сахара и питания',
+          debugShowCheckedModeBanner: false,
+          themeMode: ThemeManager.instance.themeMode,
+          theme: ThemeData(
+            colorSchemeSeed: Colors.teal,
+            useMaterial3: true,
+            brightness: Brightness.light,
+          ),
+          darkTheme: ThemeData(
+            colorSchemeSeed: Colors.teal,
+            useMaterial3: true,
+            brightness: Brightness.dark,
+          ),
+          home: const MainTabsScreen(),
+        );
+      },
     );
   }
 }
@@ -56,18 +52,16 @@ class MainTabsScreen extends StatefulWidget {
 }
 
 class _MainTabsScreenState extends State<MainTabsScreen> {
-  int _selectedIndex = 0; // По умолчанию вкладка "Сахар"
+  int _selectedIndex = 0;
   SyncService? _syncService;
 
   @override
   void initState() {
     super.initState();
-    // Запускаем синхронизацию в фоне, не блокируя UI
     _initSyncAsync();
   }
 
   void _initSyncAsync() {
-    // Не используем await — запускаем в фоне
     Future(() async {
       try {
         final syncService = SyncService(
@@ -75,11 +69,7 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
           token: AppConfig.syncToken,
         );
         await syncService.startPeriodicSync();
-        if (mounted) {
-          setState(() {
-            _syncService = syncService;
-          });
-        }
+        if (mounted) setState(() => _syncService = syncService);
       } catch (e) {
         print('Ошибка инициализации синхронизации: $e');
       }
@@ -106,9 +96,7 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _selectedIndex,
-        onDestinationSelected: (index) {
-          setState(() => _selectedIndex = index);
-        },
+        onDestinationSelected: (index) => setState(() => _selectedIndex = index),
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.monitor_heart_outlined),

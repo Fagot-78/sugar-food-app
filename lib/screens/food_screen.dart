@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/food_product.dart';
 import '../models/food_entry.dart';
 import '../models/meal_entry.dart';
@@ -9,6 +10,7 @@ import 'add_meal_screen.dart';
 
 class FoodScreen extends StatefulWidget {
   const FoodScreen({super.key});
+
   @override
   State<FoodScreen> createState() => _FoodScreenState();
 }
@@ -18,6 +20,8 @@ class _FoodScreenState extends State<FoodScreen> {
   List<MealEntry> _allMeals = [];
   List<FoodEntry> _allFoodEntries = [];
   bool _isLoading = true;
+  double _minCalories = 1500;
+  double _maxCalories = 2500;
 
   static const mealColors = {
     'Завтрак': Color(0xFF66BB6A),
@@ -27,32 +31,39 @@ class _FoodScreenState extends State<FoodScreen> {
     'Ужин': Color(0xFF42A5F5),
     'Перекус': Color(0xFFAB47BC),
   };
-
   static const int _maxVisibleProducts = 3;
 
   @override
   void initState() {
     super.initState();
-    _loadAllData();
+    _loadSettingsAndData();
+  }
+
+  Future<void> _loadSettingsAndData() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      setState(() {
+        _minCalories = prefs.getDouble('calorie_min') ?? 1500.0;
+        _maxCalories = prefs.getDouble('calorie_max') ?? 2500.0;
+      });
+    } catch (_) {}
+    await _loadAllData();
   }
 
   Future<void> _loadAllData() async {
     setState(() => _isLoading = true);
     List<MealEntry> meals = [];
     List<FoodEntry> entries = [];
-
     try {
       meals = await _db.getAllMealEntries();
     } catch (e) {
       print('[FoodScreen] ОШИБКА getAllMealEntries: $e');
     }
-
     try {
       entries = await _db.getFoodEntries();
     } catch (e) {
       print('[FoodScreen] ОШИБКА getFoodEntries: $e');
     }
-
     if (mounted) {
       setState(() {
         _allMeals = meals;
@@ -75,12 +86,21 @@ class _FoodScreenState extends State<FoodScreen> {
     return _allFoodEntries.where((e) => _dateKey(e.dateTime) == key).toList();
   }
 
+  double _dayCalories(DateTime date) =>
+      _mealsOn(date).fold(0.0, (s, m) => s + m.totalCalories) +
+      _entriesOn(date).fold(0.0, (s, e) => s + e.calories);
+
+  Color _dayBadgeColor(double cal) {
+    if (cal > _maxCalories) return Colors.red.shade400;
+    if (cal < _minCalories) return Colors.amber.shade400;
+    return Colors.green.shade400;
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-
     final dateSet = <String>{};
     for (final m in _allMeals) dateSet.add(_dateKey(m.dateTime));
     for (final e in _allFoodEntries) dateSet.add(_dateKey(e.dateTime));
@@ -107,7 +127,7 @@ class _FoodScreenState extends State<FoodScreen> {
               children: [
                 Expanded(
                   child: RefreshIndicator(
-                    onRefresh: _loadAllData,
+                    onRefresh: _loadSettingsAndData,
                     child: sortedDates.isEmpty
                         ? ListView(
                             padding: const EdgeInsets.all(16),
@@ -142,25 +162,51 @@ class _FoodScreenState extends State<FoodScreen> {
                               final meals = _mealsOn(date);
                               final entries = _entriesOn(date);
                               final isToday = key == _dateKey(today);
-
+                              final dayCal = _dayCalories(date);
                               return Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Padding(
                                     padding:
                                         const EdgeInsets.symmetric(vertical: 8),
-                                    child: Text(
-                                      isToday
-                                          ? 'Сегодня ${DateFormat('dd.MM.yyyy').format(date)}'
-                                          : DateFormat('dd.MM.yyyy EEEE')
-                                              .format(date),
-                                      style: theme.textTheme.titleMedium
-                                          ?.copyWith(
-                                        fontWeight: FontWeight.bold,
-                                        color: isToday
-                                            ? theme.colorScheme.primary
-                                            : null,
-                                      ),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            isToday
+                                                ? 'Сегодня ${DateFormat('dd.MM.yyyy').format(date)}'
+                                                : DateFormat('dd.MM.yyyy EEEE',
+                                                        'ru')
+                                                    .format(date),
+                                            style:
+                                                theme.textTheme.titleMedium
+                                                    ?.copyWith(
+                                              fontWeight: FontWeight.bold,
+                                              color: isToday
+                                                  ? theme.colorScheme.primary
+                                                  : null,
+                                            ),
+                                          ),
+                                        ),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 10, vertical: 4),
+                                          decoration: BoxDecoration(
+                                            color: _dayBadgeColor(dayCal)
+                                                .withOpacity(0.18),
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                          ),
+                                          child: Text(
+                                            '${dayCal.round()} ккал',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.bold,
+                                              color: _dayBadgeColor(dayCal),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
                                   ...meals.map((m) => _buildMealCard(theme, m)),
@@ -188,7 +234,6 @@ class _FoodScreenState extends State<FoodScreen> {
     final visibleProducts = products.take(_maxVisibleProducts).toList();
     final hasMore = products.length > _maxVisibleProducts;
     final hiddenCount = products.length - _maxVisibleProducts;
-
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: InkWell(
@@ -257,8 +302,7 @@ class _FoodScreenState extends State<FoodScreen> {
                       Colors.orange),
                   _nutCol('Б', meal.totalProteins.toStringAsFixed(1),
                       Colors.red),
-                  _nutCol('Ж', meal.totalFats.toStringAsFixed(1),
-                      Colors.blue),
+                  _nutCol('Ж', meal.totalFats.toStringAsFixed(1), Colors.blue),
                   _nutCol('Угл.', meal.totalCarbs.toStringAsFixed(1),
                       Colors.brown),
                 ],
@@ -297,12 +341,11 @@ class _FoodScreenState extends State<FoodScreen> {
         entries.fold(0.0, (s, e) => s + e.fats);
     final carb = meals.fold(0.0, (s, m) => s + m.totalCarbs) +
         entries.fold(0.0, (s, e) => s + e.carbs);
-
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(16, 10, 84, 10),
       decoration: BoxDecoration(
-        color: Colors.green.shade50,
+        color: _dayBadgeColor(cal).withOpacity(0.12),
         border: Border(top: BorderSide(color: Colors.grey.shade300)),
       ),
       child: DefaultTextStyle(
@@ -328,8 +371,7 @@ class _FoodScreenState extends State<FoodScreen> {
       children: [
         Text('$label ', style: TextStyle(color: Colors.grey.shade600)),
         Text(value,
-            style: TextStyle(
-                fontWeight: FontWeight.bold, color: color)),
+            style: TextStyle(fontWeight: FontWeight.bold, color: color)),
       ],
     );
   }
@@ -342,10 +384,7 @@ class _FoodScreenState extends State<FoodScreen> {
         const SizedBox(height: 2),
         Text(value,
             style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-              color: color,
-            )),
+                fontSize: 16, fontWeight: FontWeight.bold, color: color)),
       ],
     );
   }
@@ -369,7 +408,7 @@ class _FoodScreenState extends State<FoodScreen> {
                       builder: (_) =>
                           AddMealScreen(initialDateTime: DateTime.now())),
                 );
-                if (result == true) _loadAllData();
+                if (result == true) _loadSettingsAndData();
               },
             ),
             const Divider(height: 1),
@@ -390,9 +429,7 @@ class _FoodScreenState extends State<FoodScreen> {
 
   Future<void> _showManualProductsList(BuildContext context) async {
     final products = await _db.getAllManualProducts();
-    
     if (!context.mounted) return;
-    
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -477,7 +514,8 @@ class _FoodScreenState extends State<FoodScreen> {
     );
   }
 
-  Future<void> _editManualProduct(BuildContext context, FoodProduct product) async {
+  Future<void> _editManualProduct(
+      BuildContext context, FoodProduct product) async {
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => _ManualProductDialog(existing: product),
@@ -501,7 +539,7 @@ class _FoodScreenState extends State<FoodScreen> {
       context,
       MaterialPageRoute(builder: (_) => AddMealScreen(editMeal: meal)),
     );
-    if (result == true) _loadAllData();
+    if (result == true) _loadSettingsAndData();
   }
 
   Future<void> _searchProduct(BuildContext context) async {
@@ -509,9 +547,7 @@ class _FoodScreenState extends State<FoodScreen> {
       context: context,
       delegate: FoodSearchDelegate(),
     );
-    if (product != null) {
-      _addFoodEntry(context, product);
-    }
+    if (product != null) _addFoodEntry(context, product);
   }
 
   Future<void> _addManualProduct(BuildContext context) async {
@@ -543,8 +579,15 @@ class _FoodScreenState extends State<FoodScreen> {
       final entry =
           FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
       await _db.insertFoodEntry(entry);
-      await _db.recordProductUsage(product.name);
-      _loadAllData();
+      await _db.recordProductUsage(
+        product.name,
+        kcal: product.calories100g,
+        proteins: product.proteins100g,
+        fats: product.fats100g,
+        carbs: product.carbs100g,
+        sugars: product.sugar100g,
+      );
+      _loadSettingsAndData();
     }
   }
 
@@ -567,7 +610,7 @@ class _FoodScreenState extends State<FoodScreen> {
     );
     if (confirmed == true) {
       await _db.deleteFoodEntry(entry.id!);
-      _loadAllData();
+      _loadSettingsAndData();
     }
   }
 
@@ -588,7 +631,7 @@ class _FoodScreenState extends State<FoodScreen> {
     );
     if (confirmed == true && meal.id != null) {
       await _db.deleteMealEntry(meal.id!);
-      _loadAllData();
+      _loadSettingsAndData();
     }
   }
 }
@@ -597,36 +640,106 @@ class _GramsDialog extends StatefulWidget {
   final String productName;
   final double initialWeight;
   const _GramsDialog({required this.productName, this.initialWeight = 100});
+
   @override
   State<_GramsDialog> createState() => _GramsDialogState();
 }
 
 class _GramsDialogState extends State<_GramsDialog> {
   late TextEditingController _c;
+  double _currentWeight = 0;
+
   @override
   void initState() {
     super.initState();
-    _c = TextEditingController(text: widget.initialWeight.toStringAsFixed(0));
+    _currentWeight = widget.initialWeight;
+    _c = TextEditingController(text: _currentWeight.toStringAsFixed(0));
+    _c.addListener(() {
+      final v = double.tryParse(_c.text);
+      if (v != null && v >= 0) _currentWeight = v;
+    });
   }
+
   @override
   void dispose() {
     _c.dispose();
     super.dispose();
   }
 
+  void _adjust(double delta) {
+    final newValue = (_currentWeight + delta).clamp(0.0, 99999.0);
+    _currentWeight = newValue;
+    _c.text = newValue.toStringAsFixed(0);
+  }
+
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: Text(widget.productName),
-        content: TextField(
-          controller: _c,
-          keyboardType: TextInputType.numberWithOptions(decimal: true),
-          decoration:
-              const InputDecoration(labelText: 'Вес порции', suffixText: 'г'),
+        title: Text(widget.productName, textAlign: TextAlign.center),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Material(
+                  color: Theme.of(context).colorScheme.primaryContainer,
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    icon: const Icon(Icons.remove, size: 28),
+                    onPressed: () => _adjust(-100),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                SizedBox(
+                  width: 120,
+                  child: TextField(
+                    controller: _c,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        fontSize: 24, fontWeight: FontWeight.bold),
+                    keyboardType: TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'Вес',
+                      suffixText: 'г',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Material(
+                  color: Theme.of(context).colorScheme.primaryContainer,
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    icon: const Icon(Icons.add, size: 28),
+                    onPressed: () => _adjust(100),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                TextButton.icon(
+                  onPressed: () => _adjust(-50),
+                  icon: const Icon(Icons.remove, size: 16),
+                  label: const Text('50 г'),
+                ),
+                const SizedBox(width: 8),
+                TextButton.icon(
+                  onPressed: () => _adjust(50),
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('50 г'),
+                ),
+              ],
+            ),
+          ],
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Отмена')),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Отмена'),
+          ),
           FilledButton(
             onPressed: () {
               final v = double.tryParse(_c.text);
@@ -641,6 +754,7 @@ class _GramsDialogState extends State<_GramsDialog> {
 class _ManualProductDialog extends StatefulWidget {
   final FoodProduct? existing;
   const _ManualProductDialog({this.existing});
+
   @override
   State<_ManualProductDialog> createState() => _ManualProductDialogState();
 }
@@ -653,7 +767,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
   final _fatC = TextEditingController();
   final _carbC = TextEditingController();
   final _sugC = TextEditingController();
-  
+
   @override
   void initState() {
     super.initState();
@@ -664,7 +778,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
     _carbC.text = widget.existing?.carbs100g?.toString() ?? '';
     _sugC.text = widget.existing?.sugar100g?.toString() ?? '';
   }
-  
+
   @override
   void dispose() {
     _nameC.dispose();
@@ -678,7 +792,9 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: Text(widget.existing != null ? 'Редактировать продукт' : 'Добавить продукт вручную'),
+        title: Text(widget.existing != null
+            ? 'Редактировать продукт'
+            : 'Добавить продукт вручную'),
         content: Form(
           key: _formKey,
           child: SingleChildScrollView(
@@ -723,8 +839,9 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Отмена')),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Отмена'),
+          ),
           FilledButton(
             onPressed: () {
               if (_formKey.currentState!.validate()) {
@@ -742,5 +859,6 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
           ),
         ],
       );
+
   static double? _p(String s) => s.isEmpty ? null : double.tryParse(s);
 }

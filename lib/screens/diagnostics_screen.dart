@@ -23,25 +23,31 @@ class DiagnosticsScreen extends StatelessWidget {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              _buildRow('Таблица product_usage', '${data['usageCount']} записей'),
+              _buildRow('Таблица product_usage',
+                  '${recent.length + popular.length} записей (уникальных)'),
               const SizedBox(height: 16),
-              Text('Последние:', style: Theme.of(context).textTheme.titleSmall),
+              Text('Последние:',
+                  style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 8),
               ...recent.map((item) => ListTile(
-                title: Text(item['product_name'] as String),
-                subtitle: Text(
-                  'Использований: ${item['use_count']}, '
-                  'Ккал: ${item['kcal'] ?? 'нет'}'),
-              )),
+                    title: Text(item['product_name'] as String),
+                    subtitle: Text(
+                      'Использований: ${item['use_count']}, '
+                      'Ккал: ${item['kcal'] ?? 'нет'}, '
+                      'Последний: ${item['last_used_at']}',
+                    ),
+                  )),
               const SizedBox(height: 16),
-              Text('Популярные:', style: Theme.of(context).textTheme.titleSmall),
+              Text('Популярные:',
+                  style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 8),
               ...popular.map((item) => ListTile(
-                title: Text(item['product_name'] as String),
-                subtitle: Text(
-                  'Использований: ${item['use_count']}, '
-                  'Ккал: ${item['kcal'] ?? 'нет'}'),
-              )),
+                    title: Text(item['product_name'] as String),
+                    subtitle: Text(
+                      'Использований: ${item['use_count']}, '
+                      'Ккал: ${item['kcal'] ?? 'нет'}',
+                    ),
+                  )),
             ],
           );
         },
@@ -51,10 +57,12 @@ class DiagnosticsScreen extends StatelessWidget {
 
   Future<Map<String, dynamic>> _loadDiagnostics() async {
     final db = DatabaseHelper.instance;
-    final usageCount = await db.getProductUsageCount();
-    final recent = await db.getProductUsageRaw(limit: 10, orderBy: 'last_used_at DESC');
-    final popular = await db.getProductUsageRaw(limit: 10, orderBy: 'use_count DESC');
-    return {'usageCount': usageCount, 'recent': recent, 'popular': popular};
+    final recent = await db.getRecentProducts(limit: 10);
+    final popular = await db.getPopularProducts(limit: 10);
+    return {
+      'recent': recent,
+      'popular': popular,
+    };
   }
 
   Widget _buildRow(String label, String value) {
