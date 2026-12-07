@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/meal_entry.dart';
 import '../database/database_helper.dart';
 import '../widgets/food_search_delegate.dart';
@@ -20,8 +21,8 @@ class _AddMealScreenState extends State<AddMealScreen> {
   final List<MealProductItem> _items = [];
   bool _isLoading = false;
   bool _isEditing = false;
-
-  static const mealTypes = [
+  
+  static const List<String> _defaultMealTypes = [
     'Завтрак',
     'Второй завтрак',
     'Обед',
@@ -29,16 +30,106 @@ class _AddMealScreenState extends State<AddMealScreen> {
     'Ужин',
     'Перекус',
   ];
+  
+  List<String> _mealTypes = [];
+  static const String _customTypesKey = 'custom_meal_types';
 
   @override
   void initState() {
     super.initState();
     _selectedDateTime = widget.initialDateTime ?? DateTime.now();
+    _mealType = _getDefaultMealType(_selectedDateTime);
+    
     if (widget.editMeal != null) {
       _isEditing = true;
       _mealType = widget.editMeal!.mealType;
       _selectedDateTime = widget.editMeal!.dateTime;
       _items.addAll(widget.editMeal!.items);
+    }
+    
+    // Инициализируем список сразу, чтобы UI не мерцал
+    _mealTypes = List.from(_defaultMealTypes);
+    if (!_mealTypes.contains(_mealType)) {
+      _mealTypes.add(_mealType);
+    }
+    
+    _loadCustomTypes();
+  }
+
+  String _getDefaultMealType(DateTime dt) {
+    if (dt.hour < 12) return 'Завтрак';
+    if (dt.hour < 17) return 'Обед';
+    return 'Ужин';
+  }
+
+  Future<void> _loadCustomTypes() async {
+    final prefs = await SharedPreferences.getInstance();
+    final customTypes = prefs.getStringList(_customTypesKey) ?? [];
+    final allTypes = [..._defaultMealTypes, ...customTypes];
+    
+    // Если редактируем старую запись с кастомным типом, которого нет в списке
+    if (widget.editMeal != null && !allTypes.contains(widget.editMeal!.mealType)) {
+      allTypes.add(widget.editMeal!.mealType);
+    }
+    if (!allTypes.contains(_mealType)) {
+      allTypes.add(_mealType);
+    }
+
+    if (mounted) {
+      setState(() {
+        _mealTypes = allTypes;
+      });
+    }
+  }
+
+  Future<void> _addCustomMealType() async {
+    final controller = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Новый тип приема пищи'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: 'Название типа',
+            hintText: 'Например: Бранч',
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final text = controller.text.trim();
+              if (text.isNotEmpty) {
+                Navigator.pop(ctx, text);
+              }
+            },
+            child: const Text('Добавить'),
+          ),
+        ],
+      ),
+    );
+
+    if (result != null && result.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      final customTypes = prefs.getStringList(_customTypesKey) ?? [];
+      if (!customTypes.contains(result) && !_defaultMealTypes.contains(result)) {
+        customTypes.add(result);
+        await prefs.setStringList(_customTypesKey, customTypes);
+      }
+      
+      if (mounted) {
+        setState(() {
+          if (!_mealTypes.contains(result)) {
+            _mealTypes.add(result);
+          }
+          _mealType = result;
+        });
+      }
     }
   }
 
@@ -48,6 +139,7 @@ class _AddMealScreenState extends State<AddMealScreen> {
     final totalProteins = _items.fold(0.0, (s, i) => s + i.proteins);
     final totalFats = _items.fold(0.0, (s, i) => s + i.fats);
     final totalCarbs = _items.fold(0.0, (s, i) => s + i.carbs);
+
     return Scaffold(
       appBar: AppBar(
         title: Text(_isEditing ? 'Редактировать приём пищи' : 'Добавить приём пищи'),
@@ -57,15 +149,31 @@ class _AddMealScreenState extends State<AddMealScreen> {
           Padding(
             padding: const EdgeInsets.all(16),
             child: DropdownButtonFormField<String>(
-              value: _mealType,
+              value: _mealTypes.contains(_mealType) ? _mealType : null,
               decoration: const InputDecoration(
-                labelText: 'Тип приёма пищи',
+                labelText: 'Тип приема пищи',
                 border: OutlineInputBorder(),
               ),
-              items: mealTypes
-                  .map((t) => DropdownMenuItem(value: t, child: Text(t)))
-                  .toList(),
-              onChanged: (v) => setState(() => _mealType = v!),
+              items: [
+                ..._mealTypes.map((t) => DropdownMenuItem(value: t, child: Text(t))),
+                const DropdownMenuItem(
+                  value: '__add_new__',
+                  child: Row(
+                    children: [
+                      Icon(Icons.add_circle_outline, size: 20),
+                      SizedBox(width: 8),
+                      Text('Добавить свой тип...'),
+                    ],
+                  ),
+                ),
+              ],
+              onChanged: (v) async {
+                if (v == '__add_new__') {
+                  await _addCustomMealType();
+                } else if (v != null) {
+                  setState(() => _mealType = v);
+                }
+              },
             ),
           ),
           Padding(
@@ -231,6 +339,7 @@ class _AddMealScreenState extends State<AddMealScreen> {
       delegate: FoodSearchDelegate(),
     );
     if (product == null) return;
+
     if (product.isManual && product.name.isEmpty) {
       final result = await showDialog<Map<String, dynamic>>(
         context: context,
@@ -464,6 +573,7 @@ class _ManualProductDialogWidget extends StatelessWidget {
     final fatC = TextEditingController();
     final carbC = TextEditingController();
     final sugC = TextEditingController();
+
     return AlertDialog(
       title: const Text('Добавить продукт'),
       content: SingleChildScrollView(

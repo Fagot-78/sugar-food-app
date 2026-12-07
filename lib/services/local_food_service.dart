@@ -20,12 +20,12 @@ class LocalFoodService {
     final dbPath = join(dir.path, _dbFileName);
     final gzPath = '$dbPath.gz';
 
+    // 1. Скачиваем .gz файл потоково (не в память)
     final request = http.Request('GET', Uri.parse(_serverUrl));
     final response = await request.send();
     if (response.statusCode != 200) {
       throw Exception('Ошибка загрузки: ${response.statusCode}');
     }
-
     final totalBytes = response.contentLength ?? 0;
     int receivedBytes = 0;
     final sink = File(gzPath).openWrite();
@@ -38,15 +38,17 @@ class LocalFoodService {
     }
     await sink.close();
 
+    // 2. Удаляем старую базу если есть
     final dbFile = File(dbPath);
     if (await dbFile.exists()) await dbFile.delete();
-    final dbSink = dbFile.openWrite();
-    await for (final chunk in File(gzPath).openRead().transform(gzip.decoder)) {
-      dbSink.add(chunk);
-    }
-    await dbSink.close();
-    await File(gzPath).delete();
 
+    // 3. Распаковываем через системный gunzip (потоково, без нагрузки на RAM)
+    final gunzipResult = await Process.run('gunzip', ['-f', gzPath]);
+    if (gunzipResult.exitCode != 0) {
+      throw Exception('Ошибка распаковки: ${gunzipResult.stderr}');
+    }
+
+    // 4. Закрываем старое соединение с БД
     await closeDatabase();
   }
 
@@ -73,26 +75,27 @@ class LocalFoodService {
 
   Future<List<FoodProduct>> searchProducts(String query) async {
     if (query.trim().isEmpty) return [];
-
     final db = await _openProductsDb();
     final tokens = _tokenize(query);
     if (tokens.isEmpty) return [];
-
-    // INTERSECT + INDEXED BY форсирует использование индекса idx_word
     final subqueries = tokens
         .map((_) => 'SELECT product_id FROM product_words INDEXED BY idx_word WHERE word LIKE ?')
         .join(' INTERSECT ');
     final params = tokens.map((t) => '$t%').toList();
-
     final results = await db.rawQuery('''
-      SELECT p.code, p.name, p.brands, p.kcal, p.proteins, p.fats,
-             p.carbs, p.sugars, p.fiber, p.salt
+      SELECT p.code, p.name, p.brands, p.countries,
+             p.kcal, p.proteins, p.fats, p.carbs, p.sugars, p.fiber, p.salt,
+             p.ingredients, p.categories,
+             p.polyols, p.sorbitol, p.maltitol, p.isomalt, p.erythritol,
+             p.starch, p.added_sugars,
+             p.sucrose, p.glucose, p.fructose, p.lactose, p.maltose, p.maltodextrins,
+             p.serving_size, p.serving_quantity,
+             p.states, p.additives, p.glycemic_index
       FROM products p
       WHERE p.rowid IN ($subqueries)
       ORDER BY length(p.name)
       LIMIT 50
     ''', params);
-
     return results.map((m) => FoodProduct(
       name: m['name'] as String? ?? 'Неизвестно',
       barcode: m['code'] as String?,
@@ -102,6 +105,29 @@ class LocalFoodService {
       carbs100g: (m['carbs'] as num?)?.toDouble(),
       sugar100g: (m['sugars'] as num?)?.toDouble(),
       brands: m['brands'] as String?,
+      countries: m['countries'] as String?,
+      ingredients: m['ingredients'] as String?,
+      categories: m['categories'] as String?,
+      fiber100g: (m['fiber'] as num?)?.toDouble(),
+      salt100g: (m['salt'] as num?)?.toDouble(),
+      polyols100g: (m['polyols'] as num?)?.toDouble(),
+      sorbitol100g: (m['sorbitol'] as num?)?.toDouble(),
+      maltitol100g: (m['maltitol'] as num?)?.toDouble(),
+      isomalt100g: (m['isomalt'] as num?)?.toDouble(),
+      erythritol100g: (m['erythritol'] as num?)?.toDouble(),
+      starch100g: (m['starch'] as num?)?.toDouble(),
+      addedSugars100g: (m['added_sugars'] as num?)?.toDouble(),
+      sucrose100g: (m['sucrose'] as num?)?.toDouble(),
+      glucose100g: (m['glucose'] as num?)?.toDouble(),
+      fructose100g: (m['fructose'] as num?)?.toDouble(),
+      lactose100g: (m['lactose'] as num?)?.toDouble(),
+      maltose100g: (m['maltose'] as num?)?.toDouble(),
+      maltodextrins100g: (m['maltodextrins'] as num?)?.toDouble(),
+      servingSize: m['serving_size'] as String?,
+      servingQuantity: (m['serving_quantity'] as num?)?.toDouble(),
+      states: m['states'] as String?,
+      additives: m['additives'] as String?,
+      glycemicIndex: (m['glycemic_index'] as num?)?.toDouble(),
     )).toList();
   }
 
