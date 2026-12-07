@@ -41,6 +41,11 @@ class _SummaryScreenState extends State<SummaryScreen> {
   List<FlSpot> _calorieSpots = [];
   double _calorieMaxDays = 1;
 
+  // Данные для почасового графика сахара
+  final Map<int, double> _hourlySugarAvg = {};
+  final Map<int, int> _hourlySugarCount = {};
+  double _hourlyYMax = 0;
+
   @override
   void initState() {
     super.initState();
@@ -77,8 +82,10 @@ class _SummaryScreenState extends State<SummaryScreen> {
       _minSugarRange = prefs.getDouble('min_sugar') ?? 4.0;
       _maxSugarRange = prefs.getDouble('max_sugar') ?? 7.0;
     } catch (_) {}
+
     final start = _range.start;
     final end = _range.end;
+
     List<SugarRecord> sugarRecords = [];
     try {
       final all = await _db.getSugarRecords();
@@ -88,6 +95,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     } catch (e) {
       print('[Summary] Ошибка загрузки сахара: $e');
     }
+
     List<MealEntry> meals = [];
     try {
       final all = await _db.getAllMealEntries();
@@ -97,6 +105,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     } catch (e) {
       print('[Summary] Ошибка загрузки питания: $e');
     }
+
     double avgSugar = 0, minSugar = 0, maxSugar = 0;
     int sugarInNormal = 0;
     if (sugarRecords.isNotEmpty) {
@@ -107,6 +116,23 @@ class _SummaryScreenState extends State<SummaryScreen> {
       sugarInNormal =
           values.where((v) => v >= _minSugarRange && v <= _maxSugarRange).length;
     }
+
+    // Почасовая агрегация сахара
+    final hourSums = <int, double>{};
+    final hourCounts = <int, int>{};
+    for (final r in sugarRecords) {
+      final hour = r.dateTime.hour;
+      hourSums[hour] = (hourSums[hour] ?? 0) + r.value;
+      hourCounts[hour] = (hourCounts[hour] ?? 0) + 1;
+    }
+    final hourlyAvg = <int, double>{};
+    double hourlyYMax = 0;
+    for (final entry in hourSums.entries) {
+      final avg = entry.value / hourCounts[entry.key]!;
+      hourlyAvg[entry.key] = avg;
+      if (avg > hourlyYMax) hourlyYMax = avg;
+    }
+
     final mealsByDay = <String, List<MealEntry>>{};
     for (final meal in meals) {
       final key =
@@ -121,8 +147,10 @@ class _SummaryScreenState extends State<SummaryScreen> {
           entry.value.fold(0.0, (sum, meal) => sum + meal.totalCalories);
       final dayProteins =
           entry.value.fold(0.0, (sum, meal) => sum + meal.totalProteins);
-      final dayFats = entry.value.fold(0.0, (sum, meal) => sum + meal.totalFats);
-      final dayCarbs = entry.value.fold(0.0, (sum, meal) => sum + meal.totalCarbs);
+      final dayFats =
+          entry.value.fold(0.0, (sum, meal) => sum + meal.totalFats);
+      final dayCarbs =
+          entry.value.fold(0.0, (sum, meal) => sum + meal.totalCarbs);
       calorieByDay[entry.key] = dayCalories;
       totalCalories += dayCalories;
       totalProteins += dayProteins;
@@ -149,6 +177,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
       final x = date.difference(start).inDays.toDouble();
       spots.add(FlSpot(x, calorieByDay[key]!));
     }
+
     if (mounted) {
       setState(() {
         _sugarRecords = sugarRecords;
@@ -165,6 +194,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
         _daysWithinCalorieGoal = daysWithinGoal;
         _calorieSpots = spots;
         _calorieMaxDays = periodDays;
+        _hourlySugarAvg
+          ..clear()
+          ..addAll(hourlyAvg);
+        _hourlySugarCount
+          ..clear()
+          ..addAll(hourCounts);
+        _hourlyYMax = hourlyYMax;
         _isLoading = false;
       });
     }
@@ -208,9 +244,11 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     _buildSugarStatsCard(theme),
                     const SizedBox(height: 16),
                     SugarGraph(
-                        records: _sugarRecords,
-                        minRange: _minSugarRange,
-                        maxRange: _maxSugarRange),
+                      records: _sugarRecords,
+                      minRange: _minSugarRange,
+                      maxRange: _maxSugarRange),
+                    const SizedBox(height: 24),
+                    _buildHourlySugarGraph(theme),
                     const SizedBox(height: 24),
                   ],
                   if (_daysWithMeals > 0) ...[
@@ -235,8 +273,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
                             const Text('Нет данных за выбранный период'),
                             const SizedBox(height: 8),
                             Text('Добавьте записи о сахаре и питании',
-                                style:
-                                    TextStyle(color: theme.disabledColor)),
+                                style: TextStyle(color: theme.disabledColor)),
                           ],
                         ),
                       ),
@@ -244,6 +281,136 @@ class _SummaryScreenState extends State<SummaryScreen> {
                 ],
               ),
             ),
+    );
+  }
+
+  /// Почасовой график сахара: X = 0..23 часа, Y = среднее значение
+  Widget _buildHourlySugarGraph(ThemeData theme) {
+    if (_hourlySugarAvg.isEmpty) return const SizedBox.shrink();
+
+    final spots = <FlSpot>[];
+    for (int h = 0; h < 24; h++) {
+      if (_hourlySugarAvg.containsKey(h)) {
+        spots.add(FlSpot(h.toDouble(), _hourlySugarAvg[h]!));
+      }
+    }
+
+    double yMin = _hourlySugarAvg.values.reduce((a, b) => a < b ? a : b);
+    double yMax = _hourlySugarAvg.values.reduce((a, b) => a > b ? a : b);
+    final yPad = ((yMax - yMin).abs() < 1 ? 1.0 : (yMax - yMin) * 0.2);
+    yMin = (yMin - yPad).clamp(0.0, double.infinity);
+    yMax = yMax + yPad;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('Сахар по часам суток', style: theme.textTheme.titleMedium),
+            const SizedBox(width: 8),
+            Icon(Icons.schedule, size: 18, color: Colors.grey.shade600),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Среднее значение сахара в каждый час за выбранный период',
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 220,
+          child: LineChart(
+            LineChartData(
+              gridData: FlGridData(
+                show: true,
+                drawHorizontalLine: true,
+                drawVerticalLine: true,
+                verticalInterval: 3,
+              ),
+              titlesData: FlTitlesData(
+                leftTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 40,
+                    getTitlesWidget: (value, meta) => Text(
+                      value.toStringAsFixed(1),
+                      style: const TextStyle(fontSize: 10),
+                    ),
+                  ),
+                ),
+                bottomTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 30,
+                    interval: 3,
+                    getTitlesWidget: (value, meta) {
+                      final hour = value.round();
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          '${hour.toString().padLeft(2, '0')}:00',
+                          style: const TextStyle(fontSize: 9),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              borderData: FlBorderData(show: false),
+              minX: 0,
+              maxX: 23,
+              minY: yMin,
+              maxY: yMax,
+              lineTouchData: LineTouchData(
+                touchTooltipData: LineTouchTooltipData(
+                  getTooltipItems: (touchedSpots) => touchedSpots
+                      .map((spot) {
+                        final hour = spot.x.round();
+                        final avg = spot.y;
+                        final count = _hourlySugarCount[hour] ?? 0;
+                        return LineTooltipItem(
+                          '${hour.toString().padLeft(2, '0')}:00\n'
+                          'Среднее: ${avg.toStringAsFixed(2)}\n'
+                          'Записей: $count',
+                          const TextStyle(color: Colors.white, fontSize: 12),
+                        );
+                      })
+                      .toList(),
+                ),
+              ),
+              lineBarsData: [
+                LineChartBarData(
+                  spots: spots,
+                  isCurved: true,
+                  curveSmoothness: 0.25,
+                  color: Colors.purple.shade600,
+                  barWidth: 3,
+                  isStrokeCapRound: true,
+                  dotData: FlDotData(
+                    show: true,
+                    getDotPainter: (spot, percent, barData, index) {
+                      final v = spot.y;
+                      final isNormal = v >= _minSugarRange && v <= _maxSugarRange;
+                      return FlDotCirclePainter(
+                        radius: 4,
+                        color: isNormal ? Colors.green : Colors.red,
+                        strokeWidth: 1,
+                        strokeColor: Colors.white,
+                      );
+                    },
+                  ),
+                  belowBarData: BarAreaData(
+                    show: true,
+                    color: Colors.purple.withOpacity(0.08),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -279,8 +446,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-                '$_sugarInNormal из $_sugarTotal измерений в диапазоне ${_minSugarRange.toStringAsFixed(1)}–${_maxSugarRange.toStringAsFixed(1)}',
-                style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+              '$_sugarInNormal из $_sugarTotal измерений в диапазоне ${_minSugarRange.toStringAsFixed(1)}–${_maxSugarRange.toStringAsFixed(1)}',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
           ],
         ),
       ),
@@ -304,9 +471,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('${_avgCalories.round()}',
                     style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.orange)),
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.orange)),
               ],
             ),
             const SizedBox(height: 12),
@@ -338,8 +505,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('$goalPercent%',
                     style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: goalPercent >= 70 ? Colors.green : Colors.orange)),
+                      fontWeight: FontWeight.bold,
+                      color: goalPercent >= 70 ? Colors.green : Colors.orange)),
               ],
             ),
           ],
@@ -365,9 +532,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
           child: LineChart(
             LineChartData(
               gridData: FlGridData(
-                  show: true,
-                  drawHorizontalLine: true,
-                  drawVerticalLine: false),
+                show: true,
+                drawHorizontalLine: true,
+                drawVerticalLine: false),
               titlesData: FlTitlesData(
                 leftTitles: AxisTitles(
                   sideTitles: SideTitles(

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'screens/sugar_diary_screen.dart';
 import 'screens/food_screen.dart';
+import 'screens/medication_screen.dart';
 import 'screens/summary_screen.dart';
 import 'screens/settings_screen.dart';
 import 'services/sync_service.dart';
@@ -90,6 +91,7 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
         children: const [
           SugarDiaryScreen(),
           FoodScreen(),
+          MedicationScreen(),
           SummaryScreen(),
           SettingsScreen(),
         ],
@@ -107,6 +109,11 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
             icon: Icon(Icons.restaurant_outlined),
             selectedIcon: Icon(Icons.restaurant),
             label: 'Питание',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.medication_outlined),
+            selectedIcon: Icon(Icons.medication),
+            label: 'Лекарства',
           ),
           NavigationDestination(
             icon: Icon(Icons.today_outlined),

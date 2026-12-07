@@ -99,13 +99,30 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
+    
+    // Поиск в локальной базе продуктов
     try {
       final available = await _localService.isDbAvailable();
-      if (available) allProducts.addAll(await _localService.searchProducts(query));
-    } catch (_) {}
+      print('[Search] База продуктов доступна: $available');
+      if (available) {
+        final localResults = await _localService.searchProducts(query);
+        print('[Search] Найдено в локальной БД: ${localResults.length}');
+        allProducts.addAll(localResults);
+      }
+    } catch (e, stack) {
+      print('❌ [Search] ОШИБКА поиска в локальной БД: $e');
+      print('❌ [Search] StackTrace: $stack');
+    }
+    
+    // Поиск среди ручных продуктов
     try {
-      allProducts.addAll(await _db.searchManualProducts(query));
-    } catch (_) {}
+      final manualResults = await _db.searchManualProducts(query);
+      print('[Search] Найдено ручных продуктов: ${manualResults.length}');
+      allProducts.addAll(manualResults);
+    } catch (e) {
+      print('[Search] searchManualProducts error: $e');
+    }
+    
     return SearchResult(products: allProducts);
   }
 
@@ -126,7 +143,8 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
               return Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
-                  child: Text('Ошибка загрузки списков:\n${snapshot.error}',
+                  child: Text(
+                      'Ошибка загрузки списков:\n${snapshot.error}',
                       textAlign: TextAlign.center),
                 ),
               );
