@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart';
 import '../database/database_helper.dart';
 import '../utils/app_logger.dart';
+import '../services/export_service.dart';
 
 class BackupScreen extends StatefulWidget {
   const BackupScreen({super.key});
@@ -16,6 +17,7 @@ class BackupScreen extends StatefulWidget {
 
 class _BackupScreenState extends State<BackupScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
+  final ExportService _exportService = ExportService();
   bool _isExporting = false;
   bool _isImporting = false;
   String? _lastBackupPath;
@@ -25,20 +27,52 @@ class _BackupScreenState extends State<BackupScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('Бэкап данных')),
+      appBar: AppBar(title: const Text('Бэкап и экспорт')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          // Экспорт отчёта в PDF
+          Card(
+            color: Colors.blue.shade50,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.picture_as_pdf, color: Colors.red.shade700),
+                      const SizedBox(width: 8),
+                      Text('Отчёт в PDF', style: theme.textTheme.titleMedium),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Полный отчёт: сводка, графики сахара и калорий, дневник за выбранный период.',
+                    style: TextStyle(fontSize: 13, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: () => _exportService.showPdfExportDialog(context),
+                    icon: const Icon(Icons.picture_as_pdf),
+                    label: const Text('Создать отчёт PDF'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          // Экспорт JSON
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Экспорт данных', style: theme.textTheme.titleMedium),
+                  Text('Экспорт данных (JSON)', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
                   const Text(
-                    'Создаёт JSON-файл со всеми данными (сахар, питание, лекарства, ручные продукты) в папке Downloads.',
+                    'Создаёт JSON-файл со всеми данными в папке Downloads.',
                     style: TextStyle(fontSize: 13, color: Colors.grey),
                   ),
                   const SizedBox(height: 16),
@@ -47,7 +81,7 @@ class _BackupScreenState extends State<BackupScreen> {
                     icon: _isExporting
                         ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.download),
-                    label: Text(_isExporting ? 'Экспорт...' : 'Экспортировать'),
+                    label: Text(_isExporting ? 'Экспорт...' : 'Экспортировать JSON'),
                   ),
                   if (_lastBackupPath != null) ...[
                     const SizedBox(height: 12),
@@ -59,6 +93,7 @@ class _BackupScreenState extends State<BackupScreen> {
             ),
           ),
           const SizedBox(height: 16),
+          // Бэкап products.db
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -82,6 +117,7 @@ class _BackupScreenState extends State<BackupScreen> {
             ),
           ),
           const SizedBox(height: 16),
+          // Импорт
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -91,7 +127,7 @@ class _BackupScreenState extends State<BackupScreen> {
                   Text('Импорт данных', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
                   const Text(
-                    'Загружает данные из JSON-файла. Существующие записи не удаляются, добавляются только новые.',
+                    'Загружает данные из JSON-файла. Существующие записи не удаляются.',
                     style: TextStyle(fontSize: 13, color: Colors.grey),
                   ),
                   const SizedBox(height: 16),
@@ -226,22 +262,16 @@ class _BackupScreenState extends State<BackupScreen> {
       setState(() {
         _isExporting = false;
         _lastBackupPath = backupFile.path;
-        _status = '✓ Экспорт завершён (с дедупликацией):\n'
-            'Сахар: ${sugarRecords.length} (из ${allSugar.length})\n'
-            'Приёмы пищи: ${mealEntries.length} (из ${allMeals.length})\n'
-            'Продукты: ${mealProducts.length} (из ${allProducts.length})\n'
-            'Ручные продукты: ${manualProducts.length} (из ${allManual.length})\n'
-            'Приёмы лекарств: ${medEntries.length} (из ${allMedEntries.length})\n'
-            'Лекарства: ${medProducts.length} (из ${allMedProducts.length})';
+        _status = '✓ Экспорт завершён:\n'
+            'Сахар: ${sugarRecords.length}\n'
+            'Приёмы пищи: ${mealEntries.length}\n'
+            'Продукты: ${mealProducts.length}\n'
+            'Ручные продукты: ${manualProducts.length}\n'
+            'Приёмы лекарств: ${medEntries.length}\n'
+            'Лекарства: ${medProducts.length}';
       });
 
-      await AppLogger.log(
-        'Экспорт завершён: ${backupFile.path} '
-        '(сахар=${sugarRecords.length}, приёмы=${mealEntries.length}, '
-        'продукты=${mealProducts.length}, ручные=${manualProducts.length}, '
-        'лекарства_приёмы=${medEntries.length}, лекарства=${medProducts.length})',
-        level: 'SUCCESS',
-      );
+      await AppLogger.log('Экспорт завершён: ${backupFile.path}', level: 'SUCCESS');
     } catch (e) {
       setState(() {
         _isExporting = false;
@@ -316,13 +346,8 @@ class _BackupScreenState extends State<BackupScreen> {
       final jsonString = await file.readAsString();
       final data = jsonDecode(jsonString) as Map<String, dynamic>;
 
-      int importedSugar = 0;
-      int importedMeals = 0;
-      int importedProducts = 0;
-      int importedManual = 0;
-      int importedMedEntries = 0;
-      int importedMedProducts = 0;
-
+      int importedSugar = 0, importedMeals = 0, importedProducts = 0;
+      int importedManual = 0, importedMedEntries = 0, importedMedProducts = 0;
       final db = await _db.database;
 
       if (data['sugar_records'] is List) {
@@ -335,7 +360,6 @@ class _BackupScreenState extends State<BackupScreen> {
           importedSugar++;
         }
       }
-
       if (data['meal_entries'] is List) {
         for (final raw in data['meal_entries'] as List) {
           final map = Map<String, dynamic>.from(raw as Map);
@@ -346,7 +370,6 @@ class _BackupScreenState extends State<BackupScreen> {
           importedMeals++;
         }
       }
-
       if (data['meal_products'] is List) {
         for (final raw in data['meal_products'] as List) {
           final map = Map<String, dynamic>.from(raw as Map);
@@ -357,7 +380,6 @@ class _BackupScreenState extends State<BackupScreen> {
           importedProducts++;
         }
       }
-
       if (data['manual_products'] is List) {
         for (final raw in data['manual_products'] as List) {
           final map = Map<String, dynamic>.from(raw as Map);
@@ -368,7 +390,6 @@ class _BackupScreenState extends State<BackupScreen> {
           importedManual++;
         }
       }
-
       if (data['medication_entries'] is List) {
         for (final raw in data['medication_entries'] as List) {
           final map = Map<String, dynamic>.from(raw as Map);
@@ -379,7 +400,6 @@ class _BackupScreenState extends State<BackupScreen> {
           importedMedEntries++;
         }
       }
-
       if (data['medication_products'] is List) {
         for (final raw in data['medication_products'] as List) {
           final map = Map<String, dynamic>.from(raw as Map);
@@ -396,18 +416,13 @@ class _BackupScreenState extends State<BackupScreen> {
         _status = '✓ Импорт завершён:\n'
             'Сахар: $importedSugar\n'
             'Приёмы пищи: $importedMeals\n'
-            'Продукты в приёмах: $importedProducts\n'
+            'Продукты: $importedProducts\n'
             'Ручные продукты: $importedManual\n'
             'Приёмы лекарств: $importedMedEntries\n'
             'Лекарства: $importedMedProducts';
       });
 
-      await AppLogger.log(
-        'Импорт завершён: сахар=$importedSugar, приёмы=$importedMeals, '
-        'продукты=$importedProducts, ручные=$importedManual, '
-        'лекарства_приёмы=$importedMedEntries, лекарства=$importedMedProducts',
-        level: 'SUCCESS',
-      );
+      await AppLogger.log('Импорт завершён', level: 'SUCCESS');
     } catch (e) {
       setState(() {
         _isImporting = false;
