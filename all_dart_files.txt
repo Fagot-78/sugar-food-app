@@ -359,6 +359,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../models/food_product.dart';
+import '../utils/app_logger.dart';
 
 class LocalFoodService {
   static Database? _productsDb;
@@ -375,12 +376,12 @@ class LocalFoodService {
     final dbPath = join(dir.path, _dbFileName);
     final gzPath = '$dbPath.gz';
 
-    // 1. Скачиваем .gz файл потоково (не в память)
     final request = http.Request('GET', Uri.parse(_serverUrl));
     final response = await request.send();
     if (response.statusCode != 200) {
       throw Exception('Ошибка загрузки: ${response.statusCode}');
     }
+
     final totalBytes = response.contentLength ?? 0;
     int receivedBytes = 0;
     final sink = File(gzPath).openWrite();
@@ -393,24 +394,31 @@ class LocalFoodService {
     }
     await sink.close();
 
-    // 2. Удаляем старую базу если есть
     final dbFile = File(dbPath);
     if (await dbFile.exists()) await dbFile.delete();
 
-    // 3. Распаковываем через системный gunzip (потоково, без нагрузки на RAM)
     final gunzipResult = await Process.run('gunzip', ['-f', gzPath]);
     if (gunzipResult.exitCode != 0) {
       throw Exception('Ошибка распаковки: ${gunzipResult.stderr}');
     }
 
-    // 4. Закрываем старое соединение с БД
     await closeDatabase();
+    await AppLogger.log('✅ База продуктов успешно загружена и распакована', level: 'SUCCESS');
   }
 
   Future<Database> _openProductsDb() async {
     if (_productsDb?.isOpen == true) return _productsDb!;
     final dir = await getApplicationDocumentsDirectory();
-    _productsDb = await openDatabase(join(dir.path, _dbFileName), readOnly: true);
+    final path = join(dir.path, _dbFileName);
+    _productsDb = await openDatabase(path, readOnly: true);
+    
+    try {
+      final cols = await _productsDb!.rawQuery('PRAGMA table_info(products)');
+      await AppLogger.log('БД открыта. Колонки products: ${cols.map((c) => c['name']).join(', ')}');
+    } catch (e) {
+      await AppLogger.log('Ошибка чтения схемы БД: $e', level: 'ERROR');
+    }
+    
     return _productsDb!;
   }
 
@@ -428,62 +436,109 @@ class LocalFoodService {
         .toList();
   }
 
+  double? _parseDouble(dynamic value) {
+    if (value == null) return null;
+    if (value is num) return value.toDouble();
+    if (value is String) {
+      final cleaned = value.replaceAll(',', '.').trim();
+      return cleaned.isEmpty ? null : double.tryParse(cleaned);
+    }
+    return null;
+  }
+
   Future<List<FoodProduct>> searchProducts(String query) async {
     if (query.trim().isEmpty) return [];
-    final db = await _openProductsDb();
-    final tokens = _tokenize(query);
-    if (tokens.isEmpty) return [];
-    final subqueries = tokens
-        .map((_) => 'SELECT product_id FROM product_words INDEXED BY idx_word WHERE word LIKE ?')
-        .join(' INTERSECT ');
-    final params = tokens.map((t) => '$t%').toList();
-    final results = await db.rawQuery('''
-      SELECT p.code, p.name, p.brands, p.countries,
-             p.kcal, p.proteins, p.fats, p.carbs, p.sugars, p.fiber, p.salt,
-             p.ingredients, p.categories,
-             p.polyols, p.sorbitol, p.maltitol, p.isomalt, p.erythritol,
-             p.starch, p.added_sugars,
-             p.sucrose, p.glucose, p.fructose, p.lactose, p.maltose, p.maltodextrins,
-             p.serving_size, p.serving_quantity,
-             p.states, p.additives, p.glycemic_index
-      FROM products p
-      WHERE p.rowid IN ($subqueries)
-      ORDER BY length(p.name)
-      LIMIT 50
-    ''', params);
-    return results.map((m) => FoodProduct(
-      name: m['name'] as String? ?? 'Неизвестно',
-      barcode: m['code'] as String?,
-      calories100g: (m['kcal'] as num?)?.toDouble(),
-      proteins100g: (m['proteins'] as num?)?.toDouble(),
-      fats100g: (m['fats'] as num?)?.toDouble(),
-      carbs100g: (m['carbs'] as num?)?.toDouble(),
-      sugar100g: (m['sugars'] as num?)?.toDouble(),
-      brands: m['brands'] as String?,
-      countries: m['countries'] as String?,
-      ingredients: m['ingredients'] as String?,
-      categories: m['categories'] as String?,
-      fiber100g: (m['fiber'] as num?)?.toDouble(),
-      salt100g: (m['salt'] as num?)?.toDouble(),
-      polyols100g: (m['polyols'] as num?)?.toDouble(),
-      sorbitol100g: (m['sorbitol'] as num?)?.toDouble(),
-      maltitol100g: (m['maltitol'] as num?)?.toDouble(),
-      isomalt100g: (m['isomalt'] as num?)?.toDouble(),
-      erythritol100g: (m['erythritol'] as num?)?.toDouble(),
-      starch100g: (m['starch'] as num?)?.toDouble(),
-      addedSugars100g: (m['added_sugars'] as num?)?.toDouble(),
-      sucrose100g: (m['sucrose'] as num?)?.toDouble(),
-      glucose100g: (m['glucose'] as num?)?.toDouble(),
-      fructose100g: (m['fructose'] as num?)?.toDouble(),
-      lactose100g: (m['lactose'] as num?)?.toDouble(),
-      maltose100g: (m['maltose'] as num?)?.toDouble(),
-      maltodextrins100g: (m['maltodextrins'] as num?)?.toDouble(),
-      servingSize: m['serving_size'] as String?,
-      servingQuantity: (m['serving_quantity'] as num?)?.toDouble(),
-      states: m['states'] as String?,
-      additives: m['additives'] as String?,
-      glycemicIndex: (m['glycemic_index'] as num?)?.toDouble(),
-    )).toList();
+    try {
+      final db = await _openProductsDb();
+      final tokens = _tokenize(query);
+      if (tokens.isEmpty) return [];
+
+      final subqueries = tokens
+          .map((_) => 'SELECT product_id FROM product_words INDEXED BY idx_word WHERE word LIKE ?')
+          .join(' INTERSECT ');
+      final params = tokens.map((t) => '$t%').toList();
+
+      final results = await db.rawQuery('''
+        SELECT p.code, p.name, p.brands, p.countries,
+        p.kcal, p.proteins, p.fats, p.carbs, p.sugars, p.fiber, p.salt,
+        p.ingredients, p.categories,
+        p.polyols, p.sorbitol, p.maltitol, p.isomalt, p.erythritol,
+        p.starch, p.added_sugars,
+        p.sucrose, p.glucose, p.fructose, p.lactose, p.maltose, p.maltodextrins,
+        p.serving_size, p.serving_quantity,
+        p.states, p.additives, p.glycemic_index
+        FROM products p
+        WHERE p.rowid IN ($subqueries)
+        ORDER BY length(p.name)
+        LIMIT 50
+      ''', params);
+
+      await AppLogger.log('✅ Поиск "$query": найдено ${results.length} продуктов', level: 'SUCCESS');
+
+      return results.map((m) => FoodProduct(
+        name: m['name'] as String? ?? 'Неизвестно',
+        barcode: m['code'] as String?,
+        calories100g: _parseDouble(m['kcal']),
+        proteins100g: _parseDouble(m['proteins']),
+        fats100g: _parseDouble(m['fats']),
+        carbs100g: _parseDouble(m['carbs']),
+        sugar100g: _parseDouble(m['sugars']),
+        brands: m['brands'] as String?,
+        countries: m['countries'] as String?,
+        ingredients: m['ingredients'] as String?,
+        categories: m['categories'] as String?,
+        fiber100g: _parseDouble(m['fiber']),
+        salt100g: _parseDouble(m['salt']),
+        polyols100g: _parseDouble(m['polyols']),
+        sorbitol100g: _parseDouble(m['sorbitol']),
+        maltitol100g: _parseDouble(m['maltitol']),
+        isomalt100g: _parseDouble(m['isomalt']),
+        erythritol100g: _parseDouble(m['erythritol']),
+        starch100g: _parseDouble(m['starch']),
+        addedSugars100g: _parseDouble(m['added_sugars']),
+        sucrose100g: _parseDouble(m['sucrose']),
+        glucose100g: _parseDouble(m['glucose']),
+        fructose100g: _parseDouble(m['fructose']),
+        lactose100g: _parseDouble(m['lactose']),
+        maltose100g: _parseDouble(m['maltose']),
+        maltodextrins100g: _parseDouble(m['maltodextrins']),
+        servingSize: m['serving_size'] as String?,
+        servingQuantity: _parseDouble(m['serving_quantity']),
+        states: m['states'] as String?,
+        additives: m['additives'] as String?,
+        glycemicIndex: _parseDouble(m['glycemic_index']),
+      )).toList();
+    } catch (e, stackTrace) {
+      await AppLogger.log('❌ ОШИБКА ПОИСКА "$query": $e\n$stackTrace', level: 'ERROR');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> searchGrlsDrugs(String query) async {
+    if (query.trim().isEmpty) return [];
+    try {
+      final db = await _openProductsDb();
+      final tokens = _tokenize(query);
+      if (tokens.isEmpty) return [];
+
+      final subqueries = tokens
+          .map((_) => 'SELECT id FROM grls_drugs WHERE trade_name LIKE ? OR mnn LIKE ?')
+          .join(' INTERSECT ');
+      final params = tokens.expand((t) => ['%$t%', '%$t%']).toList();
+
+      final results = await db.rawQuery('''
+        SELECT id, trade_name, mnn, dosage_form, manufacturer, reg_number, owner
+        FROM grls_drugs
+        WHERE id IN ($subqueries)
+        ORDER BY length(trade_name)
+        LIMIT 50
+      ''', params);
+
+      return results;
+    } catch (e) {
+      await AppLogger.log('Ошибка поиска ГРЛС: $e', level: 'ERROR');
+      return [];
+    }
   }
 
   Future<int?> getDatabaseSizeMb() async {
@@ -511,7 +566,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../database/database_helper.dart';
 import '../config.dart';
 import '../models/sync_state.dart';
-
 class SyncService {
   final String baseUrl;
   final String token;
@@ -522,13 +576,10 @@ class SyncService {
   final List<SyncLogEntry> _logs = [];
   bool _isSyncing = false;
   Function(SyncState)? onStateChanged;
-
   SyncService({required this.baseUrl, required this.token});
-
   String get deviceId => _deviceId ?? 'unknown';
   bool get isSyncing => _isSyncing;
   List<SyncLogEntry> get logs => List.unmodifiable(_logs);
-
   Future<void> startPeriodicSync() async {
     await _ensureDeviceId();
     await _loadLastSyncAt();
@@ -536,14 +587,8 @@ class SyncService {
     _sync();
     _timer = Timer.periodic(const Duration(minutes: 15), (_) => _sync());
   }
-
-  Future<void> stopSync() async {
-    _timer?.cancel();
-    _log('Синхронизация остановлена');
-  }
-
+  Future<void> stopSync() async { _timer?.cancel(); _log('Синхронизация остановлена'); }
   Future<void> syncNow() async { await _sync(); }
-
   Future<void> _ensureDeviceId() async {
     if (_deviceId != null) return;
     final prefs = await SharedPreferences.getInstance();
@@ -554,24 +599,20 @@ class SyncService {
       _log('Создан device_id: $_deviceId');
     }
   }
-
   String _generateDeviceId() {
     final now = DateTime.now().millisecondsSinceEpoch;
     return 'device_${now}_${now.hashCode.toRadixString(16)}';
   }
-
   Future<void> _loadLastSyncAt() async {
     final prefs = await SharedPreferences.getInstance();
     final ts = prefs.getInt('last_sync_at');
     if (ts != null) _lastSyncAt = DateTime.fromMillisecondsSinceEpoch(ts);
   }
-
   Future<void> _saveLastSyncAt(DateTime dt) async {
     _lastSyncAt = dt;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('last_sync_at', dt.millisecondsSinceEpoch);
   }
-
   void _log(String message, {bool isError = false}) {
     final entry = SyncLogEntry(timestamp: DateTime.now(), message: message, isError: isError);
     _logs.insert(0, entry);
@@ -579,7 +620,6 @@ class SyncService {
     _notifyState();
     print('[Sync] ${isError ? "ОШИБКА" : "INFO"}: $message');
   }
-
   void _notifyState() {
     _getPendingCounts().then((counts) {
       final state = SyncState(
@@ -595,16 +635,15 @@ class SyncService {
       onStateChanged?.call(state);
     });
   }
-
   Future<List<int>> _getPendingCounts() async {
     try {
       final sugar = await _db.getAllUnsyncedSugarRecords();
       final food = await _db.getAllUnsyncedFoodEntries();
+      final manual = await _db.getAllUnsyncedManualProducts();
       final deletions = await _db.getPendingDeletionsCount();
-      return [sugar.length, food.length, 0, deletions];
+      return [sugar.length, food.length, manual.length, deletions];
     } catch (_) { return [0, 0, 0, 0]; }
   }
-
   Future<void> _sync() async {
     if (_isSyncing) { _log('Синхронизация уже выполняется, пропускаем'); return; }
     _isSyncing = true;
@@ -621,37 +660,44 @@ class SyncService {
       await safe('Push/Питание (разовое)', _pushFoodEntries);
       await safe('Push/Питание (приёмы)', _pushMealEntries);
       await safe('Push/Питание (продукты)', _pushMealProducts);
+      await safe('Push/Ручные продукты', _pushManualProducts);
+      await safe('Push/Лекарства (приёмы)', _pushMedicationEntries);
+      await safe('Push/Лекарства (продукты)', _pushMedicationProducts);
       await safe('Push/Удаления', _pushDeletions);
       await safe('Pull/Сахар', _pullSugarRecords);
       await safe('Pull/Питание (разовое)', _pullFoodEntries);
       await safe('Pull/Питание (приёмы)', _pullMealEntries);
       await safe('Pull/Питание (продукты)', _pullMealProducts);
+      await safe('Pull/Ручные продукты', _pullManualProducts);
+      await safe('Pull/Лекарства (приёмы)', _pullMedicationEntries);
+      await safe('Pull/Лекарства (продукты)', _pullMedicationProducts);
       if (errors == 0) { _saveLastSyncAt(DateTime.now()); _log('Синхронизация завершена успешно'); }
       else { _log('Синхронизация завершена с ошибками ($errors)', isError: true); }
     } catch (e) { _log('Ошибка синхронизации: $e', isError: true); }
     finally { _isSyncing = false; _notifyState(); }
   }
-
   Future<bool> _checkHealth() async {
     try {
       final response = await http.get(Uri.parse('$baseUrl/health'), headers: _headers).timeout(const Duration(seconds: 5));
       return response.statusCode == 200;
     } catch (_) { return false; }
   }
-
   Map<String, String> get _headers => {'Content-Type': 'application/json', 'Authorization': 'Bearer $token', 'X-Device-Id': _deviceId ?? ''};
-
   Future<void> _pushSugarRecords() async {
     final records = await _db.getAllUnsyncedSugarRecords();
     if (records.isEmpty) { _log('Сахар: нет изменений для отправки'); return; }
     final payload = records.map((r) => {'local_id': r.id, 'date_time': r.dateTime.toIso8601String(), 'value': r.value, 'unit': r.unit, 'context': r.context, 'note': r.note, 'updated_at': r.updatedAt.toIso8601String()}).toList();
     final response = await http.post(Uri.parse('$baseUrl/api/sync/push/sugar'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
     if (response.statusCode == 200) {
-      for (final r in records) { if (r.id != null) await _db.markSugarRecordSynced(r.id!); }
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final r in records) {
+        final serverId = mapping[r.id.toString()];
+        await _db.markSugarRecordSynced(r.id!, serverId: serverId is int ? serverId : null);
+      }
       _log('Сахар: отправлено ${records.length} записей');
     } else { _log('Сахар: ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pushMealEntries() async {
     final entries = await _db.getAllUnsyncedMealEntries();
     if (entries.isEmpty) { _log('Питание (приёмы): нет изменений для отправки'); return; }
@@ -671,7 +717,6 @@ class SyncService {
       else _log('Питание (приёмы): отправлено ${mapping.length}');
     } else { _log('Питание (приёмы): ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pushMealProducts() async {
     final products = await _db.getAllUnsyncedMealProducts();
     if (products.isEmpty) { _log('Питание (продукты): нет изменений для отправки'); return; }
@@ -691,7 +736,56 @@ class SyncService {
       else _log('Питание (продукты): отправлено ${mapping.length}');
     } else { _log('Питание (продукты): ошибка отправки ${response.statusCode}', isError: true); }
   }
-
+  Future<void> _pushManualProducts() async {
+    final products = await _db.getAllUnsyncedManualProducts();
+    if (products.isEmpty) { _log('Ручные продукты: нет изменений для отправки'); return; }
+    final payload = products.map((p) => {'local_id': p['id'], 'name': p['name'], 'kcal': p['kcal'], 'proteins': p['proteins'], 'fats': p['fats'], 'carbs': p['carbs'], 'sugars': p['sugars']}).toList();
+    final response = await http.post(Uri.parse('$baseUrl/api/sync/push/manual_products'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final p in products) {
+        final localId = p['id'] as int;
+        final serverId = mapping[localId.toString()];
+        await _db.markManualProductSynced(localId, serverId: serverId is int ? serverId : null);
+      }
+      _log('Ручные продукты: отправлено ${products.length}');
+    } else { _log('Ручные продукты: ошибка отправки ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pushMedicationEntries() async {
+    final entries = await _db.getAllUnsyncedMedicationEntries();
+    if (entries.isEmpty) { _log('Лекарства (приёмы): нет изменений для отправки'); return; }
+    final nowIso = DateTime.now().toIso8601String();
+    final payload = entries.map((e) => {'local_id': e['id'], 'date_time': e['date_time'], 'created_at': e['created_at'], 'updated_at': e['updated_at'] ?? nowIso}).toList();
+    final response = await http.post(Uri.parse('$baseUrl/api/sync/push/medication_entries'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final e in entries) {
+        final localId = e['id'] as int;
+        final serverId = mapping[localId.toString()];
+        if (serverId is int) await _db.markMedicationEntrySynced(localId, serverId: serverId);
+      }
+      _log('Лекарства (приёмы): отправлено ${entries.length}');
+    } else { _log('Лекарства (приёмы): ошибка отправки ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pushMedicationProducts() async {
+    final products = await _db.getAllUnsyncedMedicationProducts();
+    if (products.isEmpty) { _log('Лекарства (продукты): нет изменений для отправки'); return; }
+    final nowIso = DateTime.now().toIso8601String();
+    final payload = products.map((p) => {'local_id': p['id'], 'medication_local_id': p['medication_id'], 'product_name': p['product_name'], 'mnn': p['mnn'], 'dosage_form': p['dosage_form'], 'amount': p['amount'], 'unit': p['unit'], 'dosage': p['dosage'], 'updated_at': p['updated_at'] ?? nowIso}).toList();
+    final response = await http.post(Uri.parse('$baseUrl/api/sync/push/medication_products'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final p in products) {
+        final localId = p['id'] as int;
+        final serverId = mapping[localId.toString()];
+        if (serverId is int) await _db.markMedicationProductSynced(localId, serverId: serverId);
+      }
+      _log('Лекарства (продукты): отправлено ${products.length}');
+    } else { _log('Лекарства (продукты): ошибка отправки ${response.statusCode}', isError: true); }
+  }
   Future<void> _pushFoodEntries() async {
     final entries = await _db.getAllUnsyncedFoodEntries();
     if (entries.isEmpty) { _log('Питание (разовое): нет изменений для отправки'); return; }
@@ -711,7 +805,6 @@ class SyncService {
       else _log('Питание (разовое): отправлено ${mapping.length}');
     } else { _log('Питание (разовое): ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pushDeletions() async {
     final deletions = await _db.getPendingDeletions();
     if (deletions.isEmpty) { _log('Удаления: нет pending удалений'); return; }
@@ -723,7 +816,6 @@ class SyncService {
       _log('Удаления: отправлено ${deletions.length} записей');
     } else { _log('Удаления: ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pullSugarRecords() async {
     final since = _lastSyncAt?.toIso8601String() ?? '';
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/sugar?since=$since'), headers: _headers).timeout(const Duration(seconds: 30));
@@ -733,7 +825,6 @@ class SyncService {
       for (final item in data) { await _db.upsertSugarRecordFromServer(item as Map<String, dynamic>); }
     } else { _log('Сахар: ошибка получения ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pullMealEntries() async {
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/meal_entries'), headers: _headers).timeout(const Duration(seconds: 30));
     if (response.statusCode == 200) {
@@ -742,7 +833,6 @@ class SyncService {
       for (final item in data) { await _db.upsertMealEntryFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
     } else { _log('Питание (приёмы): ошибка получения ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pullMealProducts() async {
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/meal_products'), headers: _headers).timeout(const Duration(seconds: 30));
     if (response.statusCode == 200) {
@@ -751,7 +841,30 @@ class SyncService {
       for (final item in data) { await _db.upsertMealProductFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
     } else { _log('Питание (продукты): ошибка получения ${response.statusCode}', isError: true); }
   }
-
+  Future<void> _pullManualProducts() async {
+    final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/manual_products'), headers: _headers).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as List;
+      _log('Ручные продукты: получено ${data.length} записей с сервера');
+      for (final item in data) { await _db.upsertManualProductFromServer(item as Map<String, dynamic>); }
+    } else { _log('Ручные продукты: ошибка получения ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pullMedicationEntries() async {
+    final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/medication_entries'), headers: _headers).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as List;
+      _log('Лекарства (приёмы): получено ${data.length} записей с сервера');
+      for (final item in data) { await _db.upsertMedicationEntryFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
+    } else { _log('Лекарства (приёмы): ошибка получения ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pullMedicationProducts() async {
+    final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/medication_products'), headers: _headers).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as List;
+      _log('Лекарства (продукты): получено ${data.length} записей с сервера');
+      for (final item in data) { await _db.upsertMedicationProductFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
+    } else { _log('Лекарства (продукты): ошибка получения ${response.statusCode}', isError: true); }
+  }
   Future<void> _pullFoodEntries() async {
     final since = _lastSyncAt?.toIso8601String() ?? '';
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/food?since=$since'), headers: _headers).timeout(const Duration(seconds: 30));
@@ -761,7 +874,6 @@ class SyncService {
       for (final item in data) { await _db.upsertFoodEntryFromServer(item as Map<String, dynamic>); }
     } else { _log('Питание (разовое): ошибка получения ${response.statusCode}', isError: true); }
   }
-
   Future<String?> exportBackup() async {
     try {
       final db = await _db.database;
@@ -778,7 +890,6 @@ class SyncService {
       return backupFile.path;
     } catch (e) { _log('Ошибка бэкапа: $e', isError: true); return null; }
   }
-
   Future<bool> importBackup(String filePath) async {
     try {
       final sourceFile = File(filePath);
@@ -798,121 +909,819 @@ class SyncService {
 ========================================================
 ФАЙЛ: /home/fagot/sugar-food-app/lib/services/export_service.dart
 ========================================================
-import 'package:pdf/pdf.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:csv/csv.dart';
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:printing/printing.dart';
-import 'package:share_plus/share_plus.dart';
 import '../database/database_helper.dart';
 import '../models/sugar_record.dart';
+import '../models/meal_entry.dart';
+import '../models/medication_entry.dart';
+import '../models/food_entry.dart';
 
 class ExportService {
   final DatabaseHelper _db = DatabaseHelper.instance;
 
-  Future<String> exportCsv(DateTime startDate, DateTime endDate) async {
-    final records = await _db.getSugarRecords();
-
-    final headers = [
-      'Дата', 'Время', 'Значение', 'Единица', 'Контекст', 'Заметка'
-    ];
-    final rows = <List<String>>[
-      headers,
-      ...records.map((r) => [
-            DateFormat('dd.MM.yyyy').format(r.dateTime),
-            DateFormat('HH:mm').format(r.dateTime),
-            r.value.toStringAsFixed(1),
-            r.unit,
-            r.context,
-            r.note ?? '',
-          ]),
-    ];
-
-    final csvData = const ListToCsvConverter().convert(rows);
-    final dir = await getApplicationDocumentsDirectory();
-    final fileName =
-        'sugar_export_${DateFormat('yyyyMMdd').format(DateTime.now())}.csv';
-    final file = File('${dir.path}/$fileName');
-    await file.writeAsString(csvData);
-
-    return file.path;
-  }
-
-  Future<void> shareCsv(DateTime startDate, DateTime endDate) async {
-    final path = await exportCsv(startDate, endDate);
-    await Share.shareXFiles(
-      [XFile(path)],
-      text: 'Экспорт дневника сахара',
-    );
-  }
-
-  Future<Uint8List> generatePdf(DateTime startDate, DateTime endDate) async {
-    final records = await _db.getSugarRecords();
-    final pdf = pw.Document();
-
-    final theme = pw.ThemeData.withFont(
-      base: await _loadFont(),
-    );
-
-    pdf.addPage(
-      pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(32),
-        build: (context) => [
-          pw.Header(
-            level: 0,
-            child: pw.Text('Дневник сахара и питания',
-                style: pw.TextStyle(fontSize: 24)),
-          ),
-          pw.Paragraph(
-            text: 'Период: ${DateFormat('dd.MM.yyyy').format(startDate)}'
-                ' - ${DateFormat('dd.MM.yyyy').format(endDate)}',
-          ),
-          pw.SizedBox(height: 20),
-          if (records.isEmpty)
-            pw.Paragraph(text: 'Нет данных за выбранный период')
-          else
-            pw.TableHelper.fromTextArray(
-              headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold),
-              headers: ['Дата', 'Время', 'Значение', 'Единица', 'Контекст'],
-              data: records.map((r) => [
-                    DateFormat('dd.MM.yyyy').format(r.dateTime),
-                    DateFormat('HH:mm').format(r.dateTime),
-                    r.value.toStringAsFixed(1),
-                    r.unit,
-                    r.context,
-                  ]).toList(),
-            ),
-        ],
+  Future<void> showPdfExportDialog(BuildContext context) async {
+    final now = DateTime.now();
+    DateTimeRange range = DateTimeRange(
+      start: now.subtract(const Duration(days: 7)), end: now);
+    String? saveDir;
+    bool loading = false;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setStateDialog) => AlertDialog(
+          title: const Text('Экспорт отчёта в PDF'),
+          content: loading
+              ? const SizedBox(height: 80, child: Column(children: [
+                  CircularProgressIndicator(), SizedBox(height: 16),
+                  Text('Генерация отчёта...')]))
+              : Column(mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Text('Период отчёта:'), const SizedBox(height: 4),
+                    Text('${DateFormat('dd.MM.yyyy').format(range.start)} — ${DateFormat('dd.MM.yyyy').format(range.end)}',
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 12), const Text('Папка сохранения:'),
+                    const SizedBox(height: 4),
+                    Text(saveDir ?? 'Downloads (по умолчанию)',
+                        style: TextStyle(fontSize: 12,
+                            color: saveDir != null ? Colors.teal : Colors.grey.shade600))]),
+          actions: [
+            if (!loading) TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+            if (!loading) FilledButton(onPressed: () async {
+              final picked = await showDateRangePicker(context: context,
+                  firstDate: DateTime(2020), lastDate: DateTime.now().add(const Duration(days: 1)),
+                  initialDateRange: range);
+              if (picked != null) setStateDialog(() => range = picked);
+            }, child: const Text('Период')),
+            if (!loading) OutlinedButton.icon(onPressed: () async {
+              final dir = await FilePicker.platform.getDirectoryPath();
+              if (dir != null) setStateDialog(() => saveDir = dir);
+            }, icon: const Icon(Icons.folder_open, size: 18), label: const Text('Папка')),
+            if (!loading) FilledButton.icon(onPressed: () async {
+              setStateDialog(() => loading = true);
+              try {
+                final path = await generateAndSavePdf(range.start,
+                    DateTime(range.end.year, range.end.month, range.end.day, 23, 59, 59), dir: saveDir);
+                if (context.mounted) { Navigator.pop(ctx);
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Отчёт сохранён: $path'))); }
+              } catch (e) { if (context.mounted) { setStateDialog(() => loading = false);
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка: $e'))); } }
+            }, icon: const Icon(Icons.picture_as_pdf), label: const Text('Создать PDF')),
+          ],
+        ),
       ),
     );
+  }
+
+  Future<String> generateAndSavePdf(DateTime start, DateTime end, {String? dir}) async {
+    final pdfData = await generatePdf(start, end);
+    String targetDir = dir ?? '/storage/emulated/0/Download';
+    if (targetDir.startsWith('content://') || targetDir.startsWith('file://')) targetDir = '/storage/emulated/0/Download';
+    if (!(await Directory(targetDir).exists())) targetDir = '/storage/emulated/0/Download';
+    final ts = DateFormat('yyyyMMdd_HHmm').format(DateTime.now());
+    await File('$targetDir/otchet_chernova_$ts.pdf').writeAsBytes(pdfData);
+    return 'Папка "${targetDir.split('/').lastWhere((s) => s.isNotEmpty, orElse: () => targetDir)}" · otchet_chernova_$ts.pdf';
+  }
+
+  Future<Uint8List> generatePdf(DateTime start, DateTime end) async {
+    final pdf = pw.Document();
+    final font = await _loadFont();
+    final theme = pw.ThemeData.withFont(base: font, bold: font);
+
+    final allSugar = await _db.getSugarRecords();
+    final allMeals = await _db.getAllMealEntries();
+    final allMed = await _db.getAllMedicationEntries();
+    final allFood = await _db.getFoodEntries();
+
+    final sugar = allSugar.where((r) => !r.dateTime.isBefore(start) && !r.dateTime.isAfter(end)).toList()
+      ..sort((a, b) => a.dateTime.compareTo(b.dateTime));
+    final meals = allMeals.where((m) => !m.dateTime.isBefore(start) && !m.dateTime.isAfter(end)).toList();
+    final medications = allMed.where((m) => !m.dateTime.isBefore(start) && !m.dateTime.isAfter(end)).toList();
+    final foodEntries = allFood.where((e) => !e.dateTime.isBefore(start) && !e.dateTime.isAfter(end)).toList();
+
+    // Опорные точки периода (для X-оси графиков)
+    final periodStart = DateTime(start.year, start.month, start.day);
+    final periodEnd = DateTime(end.year, end.month, end.day);
+    final daysCount = periodEnd.difference(periodStart).inDays + 1;
+    final maxDayOffset = (daysCount - 1).toDouble();
+    
+    String dateLabel(double x) {
+      final d = periodStart.add(Duration(days: x.round()));
+      return '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}';
+    }
+
+    final avgSugar = sugar.isNotEmpty
+        ? sugar.map((r) => r.value).reduce((a, b) => a + b) / sugar.length
+        : 0.0;
+
+    double totalCal = 0, totalProt = 0, totalFat = 0, totalCarb = 0;
+    for (final m in meals) { totalCal += m.totalCalories; totalProt += m.totalProteins; totalFat += m.totalFats; totalCarb += m.totalCarbs; }
+    for (final e in foodEntries) { totalCal += e.calories; totalProt += e.proteins; totalFat += e.fats; totalCarb += e.carbs; }
+    final avgCal = daysCount > 0 ? totalCal / daysCount : 0.0;
+    final avgProt = daysCount > 0 ? totalProt / daysCount : 0.0;
+    final avgFat = daysCount > 0 ? totalFat / daysCount : 0.0;
+    final avgCarb = daysCount > 0 ? totalCarb / daysCount : 0.0;
+
+    final medMap = <String, String>{};
+    for (final entry in medications) {
+      for (final item in entry.items) {
+        medMap[item.productName] = (item.dosage != null && item.dosage!.isNotEmpty)
+            ? item.dosage!
+            : '${item.amount} ${item.unit}';
+      }
+    }
+
+    // === Сахар по дням ===
+    final sugarByDay = <DateTime, List<double>>{};
+    for (final r in sugar) {
+      final d = DateTime(r.dateTime.year, r.dateTime.month, r.dateTime.day);
+      sugarByDay.putIfAbsent(d, () => []).add(r.value);
+    }
+    final sugarDayKeys = sugarByDay.keys.toList()..sort();
+    final sugarDaySpots = <_Spot>[];
+    for (final d in sugarDayKeys) {
+      final v = sugarByDay[d]!;
+      final avg = v.reduce((a, b) => a + b) / v.length;
+      final x = d.difference(periodStart).inDays.toDouble();
+      sugarDaySpots.add(_Spot(x: x, y: avg, label: '${d.day}.${d.month}'));
+    }
+
+    // === Сахар по часам ===
+    final hourSums = <int, double>{}, hourCounts = <int, int>{};
+    for (final r in sugar) {
+      final h = r.dateTime.hour;
+      hourSums[h] = (hourSums[h] ?? 0) + r.value;
+      hourCounts[h] = (hourCounts[h] ?? 0) + 1;
+    }
+    final hourlySpots = <_Spot>[];
+    for (int h = 0; h < 24; h++) {
+      if (hourCounts.containsKey(h)) {
+        hourlySpots.add(_Spot(x: h.toDouble(), y: hourSums[h]! / hourCounts[h]!, label: _hh(h)));
+      }
+    }
+
+    // === Калории по дням ===
+    final calorieByDay = <DateTime, double>{};
+    for (final m in meals) {
+      final d = DateTime(m.dateTime.year, m.dateTime.month, m.dateTime.day);
+      calorieByDay[d] = (calorieByDay[d] ?? 0) + m.totalCalories;
+    }
+    for (final e in foodEntries) {
+      final d = DateTime(e.dateTime.year, e.dateTime.month, e.dateTime.day);
+      calorieByDay[d] = (calorieByDay[d] ?? 0) + e.calories;
+    }
+    final calDayKeys = calorieByDay.keys.toList()..sort();
+    final calorieSpots = <_Spot>[];
+    for (final d in calDayKeys) {
+      final x = d.difference(periodStart).inDays.toDouble();
+      calorieSpots.add(_Spot(x: x, y: calorieByDay[d]!, label: '${d.day}.${d.month}'));
+    }
+
+    // === КБЖУ по дням ===
+    final macroByDay = <DateTime, _Macro>{};
+    for (final m in meals) {
+      final d = DateTime(m.dateTime.year, m.dateTime.month, m.dateTime.day);
+      final ex = macroByDay[d] ?? _Macro(0, 0, 0);
+      macroByDay[d] = _Macro(ex.prot + m.totalProteins, ex.fat + m.totalFats, ex.carb + m.totalCarbs);
+    }
+    for (final e in foodEntries) {
+      final d = DateTime(e.dateTime.year, e.dateTime.month, e.dateTime.day);
+      final ex = macroByDay[d] ?? _Macro(0, 0, 0);
+      macroByDay[d] = _Macro(ex.prot + e.proteins, ex.fat + e.fats, ex.carb + e.carbs);
+    }
+    final macroDayKeys = macroByDay.keys.toList()..sort();
+    final macroSpots = <_MacroSpot>[];
+    for (final d in macroDayKeys) {
+      final m = macroByDay[d]!;
+      final x = d.difference(periodStart).inDays.toDouble();
+      macroSpots.add(_MacroSpot(x: x, prot: m.prot, fat: m.fat, carb: m.carb, label: '${d.day}.${d.month}'));
+    }
+
+    final inNorm = sugar.where((r) => r.value >= 4.0 && r.value <= 10.0).length;
+    final aboveNorm = sugar.length - inNorm;
+
+    // Дневник
+    final diaryEntries = <_Diary>[];
+    for (final r in sugar) diaryEntries.add(_Diary(_DType.sugar, r.dateTime, sugar: r));
+    for (final m in meals) diaryEntries.add(_Diary(_DType.food, m.dateTime, meal: m));
+    for (final e in foodEntries) diaryEntries.add(_Diary(_DType.food, e.dateTime, food: e));
+    for (final med in medications) {
+      for (final item in med.items) {
+        diaryEntries.add(_Diary(_DType.med, med.dateTime, medItem: item));
+      }
+    }
+    diaryEntries.sort((a, b) => a.dt.compareTo(b.dt));
+    final byDay = <String, List<_Diary>>{};
+    for (final e in diaryEntries) byDay.putIfAbsent(DateFormat('yyyy-MM-dd').format(e.dt), () => []).add(e);
+    final dayKeys = byDay.keys.toList()..sort();
+
+    // ==================== СТРАНИЦА 1: Сводка + Графики сахара ====================
+    pdf.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4, margin: const pw.EdgeInsets.all(20), theme: theme,
+      footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}', style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.right),
+      build: (context) => [
+        pw.Text('Отчёт Чернова Сергея Витальевича', style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+        pw.SizedBox(height: 4),
+        pw.Text('Дата формирования: ${DateFormat('dd.MM.yyyy HH:mm').format(DateTime.now())}'),
+        pw.Text('Период: ${DateFormat('dd.MM.yyyy').format(start)} — ${DateFormat('dd.MM.yyyy').format(end)} ($daysCount дн.)'),
+        pw.SizedBox(height: 10), pw.Divider(), pw.SizedBox(height: 10),
+
+        pw.Container(padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: pw.BoxDecoration(color: PdfColors.green100, borderRadius: pw.BorderRadius.circular(4)),
+          child: pw.Text('✅ Версия 3.0: исправлены пропадающие столбцы и наложение КБЖУ',
+            style: pw.TextStyle(fontSize: 9, color: PdfColors.green800))),
+        pw.SizedBox(height: 10),
+
+        pw.Text('Сводка', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)), pw.SizedBox(height: 6),
+        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+          _statBox('Средний сахар', '${avgSugar.toStringAsFixed(1)} ммоль/л'),
+          _statBox('Ккал/день', '${avgCal.round()}'),
+          _statBox('Белки/день', '${avgProt.toStringAsFixed(1)} г'),
+          _statBox('Жиры/день', '${avgFat.toStringAsFixed(1)} г'),
+          _statBox('Углеводы/день', '${avgCarb.toStringAsFixed(1)} г'),
+        ]),
+        pw.SizedBox(height: 10),
+        if (medMap.isNotEmpty) ...[
+          pw.Text('Принимаемые лекарства:', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold)),
+          pw.Text(medMap.entries.map((e) => '${e.key} ${e.value}').join('; '), style: const pw.TextStyle(fontSize: 10)),
+        ],
+        pw.SizedBox(height: 14),
+
+        if (sugarDaySpots.isNotEmpty) ...[
+          pw.Text('График уровня сахара (среднее по дням)', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+          _lineChart(sugarDaySpots, 4.0, 10.0, PdfColors.blue700,
+            minX: 0, maxX: maxDayOffset, xLabelFormatter: dateLabel),
+          pw.SizedBox(height: 14),
+        ],
+
+        if (hourlySpots.isNotEmpty) ...[
+          pw.Text('Сахар по часам суток (среднее за период)', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+          _lineChart(hourlySpots, 4.0, 10.0, PdfColors.purple700,
+            minX: 0, maxX: 24,
+            xLabelFormatter: (x) => '${x.round().toString().padLeft(2, '0')}',
+            xLabelCount: 7),
+          pw.SizedBox(height: 14),
+        ],
+
+        if (sugar.isNotEmpty) ...[
+          pw.Text('Распределение измерений', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+          _normDistributionChart(sugar.length, inNorm, aboveNorm),
+        ],
+      ]));
+
+    // ==================== СТРАНИЦА 2: Питание ====================
+    pdf.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4, margin: const pw.EdgeInsets.all(20), theme: theme,
+      footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}', style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.right),
+      build: (context) => [
+        pw.Text('Питание', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)), pw.SizedBox(height: 8),
+
+        if (calorieSpots.isNotEmpty) ...[
+          pw.Text('Калории по дням', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+          _barChartWithGoal(calorieSpots, avgCal, PdfColors.orange700,
+            minX: 0, maxX: maxDayOffset, xLabelFormatter: dateLabel),
+          pw.SizedBox(height: 14),
+        ],
+
+        if (macroSpots.isNotEmpty) ...[
+          pw.Text('КБЖУ по дням', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+          _stackedBarChart(macroSpots,
+            minX: 0, maxX: maxDayOffset, xLabelFormatter: dateLabel),
+        ],
+      ]));
+
+    // ==================== СТРАНИЦЫ 3+: Дневник ====================
+    pdf.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4, margin: const pw.EdgeInsets.all(20), theme: theme,
+      footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}', style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.right),
+      build: (context) => [
+        pw.Text('Дневник', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)), pw.SizedBox(height: 8),
+        if (dayKeys.isEmpty) pw.Text('Нет записей за выбранный период')
+        else ...dayKeys.expand((key) => _buildDay(byDay[key]!, key)),
+      ]));
 
     return pdf.save();
   }
 
-  Future<void> sharePdf(DateTime startDate, DateTime endDate) async {
-    final pdfData = await generatePdf(startDate, endDate);
-    final dir = await getApplicationDocumentsDirectory();
-    final fileName =
-        'sugar_export_${DateFormat('yyyyMMdd').format(DateTime.now())}.pdf';
-    final file = File('${dir.path}/$fileName');
-    await file.writeAsBytes(pdfData);
+  // ===================== HELPERS: ОСИ КООРДИНАТ =====================
 
-    await Share.shareXFiles(
-      [XFile(file.path)],
-      text: 'Экспорт дневника сахара',
+  (List<double>, List<String>) _buildAxisLabels(
+      double minX, double maxX, int count, String Function(double) formatter) {
+    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
+    final fractions = <double>[];
+    final labels = <String>[];
+    for (int i = 0; i < count; i++) {
+      final frac = count <= 1 ? 0.5 : i / (count - 1);
+      fractions.add(frac);
+      labels.add(formatter(minX + xSpan * frac));
+    }
+    return (fractions, labels);
+  }
+
+  pw.Widget _renderXAxisLabels(List<double> fractions, List<String> labels, double chartW) {
+    return pw.SizedBox(
+      width: chartW, height: 16,
+      child: pw.Stack(children: [
+        for (int i = 0; i < labels.length; i++)
+          pw.Positioned(
+            left: i == 0
+                ? 5
+                : (i == labels.length - 1
+                    ? chartW - 5 - 40
+                    : 5 + (chartW - 10) * fractions[i] - 20),
+            top: 0,
+            child: pw.SizedBox(
+              width: 40,
+              child: pw.Text(
+                labels[i],
+                textAlign: i == 0
+                    ? pw.TextAlign.left
+                    : (i == labels.length - 1
+                        ? pw.TextAlign.right
+                        : pw.TextAlign.center),
+                style: const pw.TextStyle(fontSize: 8),
+              ),
+            ),
+          ),
+      ]),
     );
   }
 
+  // ===================== LINE CHART =====================
+  pw.Widget _lineChart(
+    List<_Spot> spots,
+    double normMin,
+    double normMax,
+    PdfColor color, {
+    required double minX,
+    required double maxX,
+    required String Function(double x) xLabelFormatter,
+    int xLabelCount = 6,
+  }) {
+    if (spots.isEmpty) return pw.SizedBox.shrink();
+
+    final ys = spots.map((s) => s.y).toList();
+    double minY = ys.reduce(math.min), maxY = ys.reduce(math.max);
+    if (normMax > maxY) maxY = normMax;
+    if (normMin < minY) minY = normMin;
+    final pad = ((maxY - minY) < 2 ? 2.0 : (maxY - minY) * 0.15);
+    minY = math.max(0, minY - pad);
+    maxY += pad;
+    final yRange = (maxY - minY) <= 0 ? 1.0 : (maxY - minY);
+    final yLabels = <String>[for (int i = 5; i >= 0; i--) (minY + yRange * i / 5).toStringAsFixed(1)];
+
+    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
+    final (xFractions, xLabels) = _buildAxisLabels(minX, maxX, xLabelCount, xLabelFormatter);
+
+    const chartH = 180.0;
+    const chartW = 520.0;
+
+    return pw.SizedBox(
+      height: chartH + 22,
+      child: pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          pw.SizedBox(
+            width: 35, height: chartH,
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: yLabels.map((l) => pw.Text(l, style: const pw.TextStyle(fontSize: 8))).toList(),
+            ),
+          ),
+          pw.SizedBox(
+            width: chartW,
+            child: pw.Column(children: [
+              pw.SizedBox(
+                width: chartW, height: chartH,
+                child: pw.CustomPaint(
+                  size: const PdfPoint(chartW, chartH),
+                  painter: (PdfGraphics canvas, PdfPoint size) {
+                    final left = 5.0, right = size.x - 5, bottom = 5.0, top = size.y - 5;
+                    final cw = right - left, ch = top - bottom;
+                    double py(double v) => bottom + (v - minY) / yRange * ch;
+                    double px(double x) => xSpan <= 0
+                        ? (left + right) / 2
+                        : left + ((x - minX) / xSpan).clamp(0.0, 1.0) * cw;
+
+                    // Белый фон
+                    canvas.setFillColor(PdfColors.white);
+                    canvas.setStrokeColor(PdfColors.white);
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(left, bottom, cw, ch);
+
+                    // Зона нормы
+                    canvas.setFillColor(PdfColors.green100);
+                    canvas.setStrokeColor(PdfColors.green100);
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(left, py(normMin), cw, py(normMax) - py(normMin));
+
+                    // Сетка
+                    canvas.setStrokeColor(PdfColors.grey300);
+                    canvas.setLineWidth(0.3);
+                    for (int i = 0; i <= 5; i++) {
+                      final y = py(minY + yRange * i / 5);
+                      canvas.drawLine(left, y, right, y);
+                    }
+
+                    // Рамка
+                    canvas.setStrokeColor(PdfColors.grey400);
+                    canvas.setLineWidth(0.5);
+                    canvas.drawLine(left, bottom, right, bottom);
+                    canvas.drawLine(left, top, right, top);
+                    canvas.drawLine(left, bottom, left, top);
+                    canvas.drawLine(right, bottom, right, top);
+
+                    // Линия данных
+                    if (spots.length > 1) {
+                      canvas.setStrokeColor(color);
+                      canvas.setLineWidth(2.0);
+                      canvas.moveTo(px(spots[0].x), py(spots[0].y));
+                      for (final s in spots.skip(1)) {
+                        canvas.lineTo(px(s.x), py(s.y));
+                      }
+                      canvas.strokePath();
+                    }
+
+                    // Точки
+                    canvas.setFillColor(color);
+                    canvas.setStrokeColor(color);
+                    canvas.setLineWidth(0);
+                    for (final s in spots) {
+                      final x = px(s.x), y = py(s.y);
+                      canvas.drawRect(x - 2, y - 2, 4, 4);
+                    }
+                  },
+                ),
+              ),
+              pw.SizedBox(height: 2),
+              _renderXAxisLabels(xFractions, xLabels, chartW),
+            ]),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ===================== BAR CHART =====================
+  pw.Widget _barChartWithGoal(
+    List<_Spot> spots,
+    double goal,
+    PdfColor color, {
+    required double minX,
+    required double maxX,
+    required String Function(double x) xLabelFormatter,
+    int xLabelCount = 6,
+  }) {
+    if (spots.isEmpty) return pw.SizedBox.shrink();
+
+    final ys = spots.map((s) => s.y).toList();
+    double maxY = ys.reduce(math.max);
+    if (goal > maxY) maxY = goal;
+    maxY *= 1.15;
+    if (maxY <= 0) maxY = 1.0;
+    final yRange = maxY;
+    final yLabels = <String>[for (int i = 5; i >= 0; i--) (yRange * i / 5).round().toString()];
+
+    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
+    final (xFractions, xLabels) = _buildAxisLabels(minX, maxX, xLabelCount, xLabelFormatter);
+
+    double minGap = double.infinity;
+    for (int i = 1; i < spots.length; i++) {
+      minGap = math.min(minGap, spots[i].x - spots[i - 1].x);
+    }
+    if (!minGap.isFinite || minGap <= 0) minGap = xSpan;
+
+    const chartH = 180.0;
+    const chartW = 520.0;
+
+    return pw.SizedBox(
+      height: chartH + 50,
+      child: pw.Column(children: [
+        pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+          pw.SizedBox(
+            width: 35, height: chartH,
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: yLabels.map((l) => pw.Text(l, style: const pw.TextStyle(fontSize: 8))).toList(),
+            ),
+          ),
+          pw.SizedBox(
+            width: chartW, height: chartH,
+            child: pw.CustomPaint(
+              size: const PdfPoint(chartW, chartH),
+              painter: (PdfGraphics canvas, PdfPoint size) {
+                final left = 5.0, right = size.x - 5, bottom = 5.0, top = size.y - 5;
+                final cw = right - left, ch = top - bottom;
+                double py(double v) => bottom + v / yRange * ch;
+                double px(double x) => xSpan <= 0
+                    ? (left + right) / 2
+                    : left + ((x - minX) / xSpan).clamp(0.0, 1.0) * cw;
+
+                final rawBw = (minGap / xSpan) * cw * 0.7;
+                final barW = math.max(1.0, math.min(rawBw, cw * 0.15));
+
+                // Белый фон
+                canvas.setFillColor(PdfColors.white);
+                canvas.setStrokeColor(PdfColors.white);
+                canvas.setLineWidth(0);
+                canvas.drawRect(left, bottom, cw, ch);
+
+                // Сетка
+                canvas.setStrokeColor(PdfColors.grey300);
+                canvas.setLineWidth(0.3);
+                for (int i = 0; i <= 5; i++) {
+                  final y = py(yRange * i / 5);
+                  canvas.drawLine(left, y, right, y);
+                }
+
+                // Рамка
+                canvas.setStrokeColor(PdfColors.grey400);
+                canvas.setLineWidth(0.5);
+                canvas.drawLine(left, bottom, right, bottom);
+                canvas.drawLine(left, top, right, top);
+                canvas.drawLine(left, bottom, left, top);
+                canvas.drawLine(right, bottom, right, top);
+
+                // Столбцы
+                for (final s in spots) {
+                  final cx = px(s.x);
+                  final barTop = py(s.y);
+                  if (barTop > bottom) {
+                    canvas.setFillColor(color);
+                    canvas.setStrokeColor(color); // КРИТИЧНО ДЛЯ ОТРИСОВКИ
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(cx - barW / 2, bottom, barW, barTop - bottom);
+                  }
+                }
+
+                // Пунктирная линия среднего
+                canvas.setStrokeColor(PdfColors.red400);
+                canvas.setLineWidth(1.0);
+                final gy = py(goal);
+                for (double x = left; x < right; x += 8) {
+                  canvas.drawLine(x, gy, math.min(x + 4, right), gy);
+                }
+              },
+            ),
+          ),
+        ]),
+        pw.SizedBox(height: 2),
+        pw.SizedBox(
+          width: chartW + 35,
+          child: pw.Text('ср. ${goal.round()} ккал',
+            textAlign: pw.TextAlign.right,
+            style: pw.TextStyle(fontSize: 8, color: PdfColors.red400)),
+        ),
+        pw.SizedBox(height: 2),
+        pw.Row(children: [
+          pw.SizedBox(width: 35, height: 16),
+          _renderXAxisLabels(xFractions, xLabels, chartW),
+        ]),
+      ]),
+    );
+  }
+
+  // ===================== STACKED BAR (КБЖУ) =====================
+  pw.Widget _stackedBarChart(
+    List<_MacroSpot> spots, {
+    required double minX,
+    required double maxX,
+    required String Function(double x) xLabelFormatter,
+    int xLabelCount = 6,
+  }) {
+    if (spots.isEmpty) return pw.SizedBox.shrink();
+
+    final totals = spots.map((s) => s.prot + s.fat + s.carb).toList();
+    double maxY = totals.reduce(math.max) * 1.15;
+    if (maxY <= 0) maxY = 1.0;
+    final yRange = maxY;
+    final yLabels = <String>[for (int i = 5; i >= 0; i--) (yRange * i / 5).round().toString()];
+
+    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
+    final (xFractions, xLabels) = _buildAxisLabels(minX, maxX, xLabelCount, xLabelFormatter);
+
+    double minGap = double.infinity;
+    for (int i = 1; i < spots.length; i++) {
+      minGap = math.min(minGap, spots[i].x - spots[i - 1].x);
+    }
+    if (!minGap.isFinite || minGap <= 0) minGap = xSpan;
+
+    const chartH = 180.0;
+    const chartW = 520.0;
+
+    return pw.SizedBox(
+      height: chartH + 50,
+      child: pw.Column(children: [
+        pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+          pw.SizedBox(
+            width: 35, height: chartH,
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: yLabels.map((l) => pw.Text(l, style: const pw.TextStyle(fontSize: 8))).toList(),
+            ),
+          ),
+          pw.SizedBox(
+            width: chartW, height: chartH,
+            child: pw.CustomPaint(
+              size: const PdfPoint(chartW, chartH),
+              painter: (PdfGraphics canvas, PdfPoint size) {
+                final left = 5.0, right = size.x - 5, bottom = 5.0, top = size.y - 5;
+                final cw = right - left, ch = top - bottom;
+                double py(double v) => bottom + v / yRange * ch;
+                double px(double x) => xSpan <= 0
+                    ? (left + right) / 2
+                    : left + ((x - minX) / xSpan).clamp(0.0, 1.0) * cw;
+
+                final rawBw = (minGap / xSpan) * cw * 0.7;
+                final barW = math.max(1.0, math.min(rawBw, cw * 0.15));
+
+                // Белый фон
+                canvas.setFillColor(PdfColors.white);
+                canvas.setStrokeColor(PdfColors.white);
+                canvas.setLineWidth(0);
+                canvas.drawRect(left, bottom, cw, ch);
+
+                // Сетка
+                canvas.setStrokeColor(PdfColors.grey300);
+                canvas.setLineWidth(0.3);
+                for (int i = 0; i <= 5; i++) {
+                  final y = py(yRange * i / 5);
+                  canvas.drawLine(left, y, right, y);
+                }
+
+                // Рамка
+                canvas.setStrokeColor(PdfColors.grey400);
+                canvas.setLineWidth(0.5);
+                canvas.drawLine(left, bottom, right, bottom);
+                canvas.drawLine(left, top, right, top);
+                canvas.drawLine(left, bottom, left, top);
+                canvas.drawLine(right, bottom, right, top);
+
+                // Столбцы: снизу вверх Белки → Жиры → Углеводы
+                for (final s in spots) {
+                  final cx = px(s.x);
+                  var y = bottom;
+                  final pH = s.prot / yRange * ch;
+                  final fH = s.fat / yRange * ch;
+                  final cH = s.carb / yRange * ch;
+                  
+                  if (pH > 0) {
+                    canvas.setFillColor(PdfColors.red400);
+                    canvas.setStrokeColor(PdfColors.red400); // КРИТИЧНО
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(cx - barW / 2, y, barW, pH);
+                  }
+                  y += pH;
+                  if (fH > 0) {
+                    canvas.setFillColor(PdfColors.blue700);
+                    canvas.setStrokeColor(PdfColors.blue700); // КРИТИЧНО
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(cx - barW / 2, y, barW, fH);
+                  }
+                  y += fH;
+                  if (cH > 0) {
+                    canvas.setFillColor(PdfColors.amber700);
+                    canvas.setStrokeColor(PdfColors.amber700); // КРИТИЧНО
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(cx - barW / 2, y, barW, cH);
+                  }
+                }
+              },
+            ),
+          ),
+        ]),
+        pw.SizedBox(height: 6),
+        pw.SizedBox(
+          height: 14,
+          child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.center, children: [
+            _legendItem(PdfColors.red400, 'Белки'), pw.SizedBox(width: 16),
+            _legendItem(PdfColors.blue700, 'Жиры'), pw.SizedBox(width: 16),
+            _legendItem(PdfColors.amber700, 'Углеводы'),
+          ]),
+        ),
+        pw.SizedBox(height: 2),
+        pw.Row(children: [
+          pw.SizedBox(width: 35, height: 16),
+          _renderXAxisLabels(xFractions, xLabels, chartW),
+        ]),
+      ]),
+    );
+  }
+
+  pw.Widget _legendItem(PdfColor color, String label) => pw.Row(mainAxisSize: pw.MainAxisSize.min, children: [
+    pw.Container(width: 10, height: 10, color: color), pw.SizedBox(width: 4),
+    pw.Text(label, style: const pw.TextStyle(fontSize: 8))]);
+
+  pw.Widget _normDistributionChart(int total, int inNorm, int aboveNorm) {
+    if (total == 0) return pw.SizedBox.shrink();
+    final pct = (inNorm / total * 100).round();
+    return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+      pw.SizedBox(height: 40, child: pw.Row(children: [
+        pw.Expanded(flex: inNorm > 0 ? inNorm : 1, child: pw.Container(color: PdfColors.green200, alignment: pw.Alignment.center,
+            child: pw.Text('в норме', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: PdfColors.white)))),
+        pw.Expanded(flex: aboveNorm > 0 ? aboveNorm : 1, child: pw.Container(color: PdfColors.red400, alignment: pw.Alignment.center,
+            child: pw.Text('выше нормы', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: PdfColors.white)))),
+      ])),
+      pw.SizedBox(height: 4),
+      pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+        pw.Text('$inNorm из $total ($pct%)', style: const pw.TextStyle(fontSize: 9)),
+        pw.Text('$aboveNorm из $total (${100-pct}%)', style: const pw.TextStyle(fontSize: 9))]),
+      pw.SizedBox(height: 12),
+      pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceAround, children: [
+        _metricCard('Всего\nизмерений', '$total', PdfColors.grey700),
+        _metricCard('В норме', '$inNorm\n($pct%)', PdfColors.green700),
+        _metricCard('Отклонения', '$aboveNorm\n(${100-pct}%)', PdfColors.red700)]),
+    ]);
+  }
+
+  pw.Widget _metricCard(String label, String value, PdfColor color) => pw.Container(width: 100,
+    padding: const pw.EdgeInsets.all(8), decoration: pw.BoxDecoration(color: PdfColors.grey100, borderRadius: pw.BorderRadius.circular(4)),
+    child: pw.Column(children: [
+      pw.Text(label, style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.center),
+      pw.SizedBox(height: 4),
+      pw.Text(value, style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold, color: color), textAlign: pw.TextAlign.center)]));
+
+  List<pw.Widget> _buildDay(List<_Diary> entries, String dateKey) {
+    final date = DateTime.parse(dateKey);
+    final widgets = <pw.Widget>[];
+    widgets.add(pw.Container(margin: const pw.EdgeInsets.only(top: 12, bottom: 6),
+      padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: pw.BoxDecoration(color: PdfColors.grey200, borderRadius: pw.BorderRadius.circular(4)),
+      child: pw.Text(DateFormat('dd.MM.yyyy EEEE', 'ru').format(date), style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold))));
+    final groups = <List<_Diary>>[];
+    for (final e in entries) { if (groups.isNotEmpty && groups.last.first.cat == e.cat) groups.last.add(e); else groups.add([e]); }
+    for (final g in groups) {
+      final t0 = DateFormat('HH:mm').format(g.first.dt), t1 = DateFormat('HH:mm').format(g.last.dt);
+      widgets.add(_groupBlock(g, g.length == 1 ? t0 : '$t0–$t1')); widgets.add(pw.SizedBox(height: 6)); }
+    double sSum = 0; int sCnt = 0; double cal = 0, prot = 0, fat = 0, carb = 0;
+    for (final e in entries) {
+      if (e.cat == _DType.sugar) { sSum += e.sugar!.value; sCnt++; }
+      if (e.cat == _DType.food) { if (e.meal != null) { cal += e.meal!.totalCalories; prot += e.meal!.totalProteins; fat += e.meal!.totalFats; carb += e.meal!.totalCarbs; }
+      else if (e.food != null) { cal += e.food!.calories; prot += e.food!.proteins; fat += e.food!.fats; carb += e.food!.carbs; } }}
+    widgets.add(pw.Container(padding: const pw.EdgeInsets.all(6),
+      decoration: pw.BoxDecoration(color: PdfColors.green50, border: pw.Border.all(color: PdfColors.green200), borderRadius: pw.BorderRadius.circular(4)),
+      child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+        pw.Text('Итог дня:', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+        if (sCnt > 0) pw.Text('Ср. сахар: ${(sSum/sCnt).toStringAsFixed(1)}', style: const pw.TextStyle(fontSize: 9)),
+        pw.Text('${cal.round()} ккал', style: const pw.TextStyle(fontSize: 9)),
+        pw.Text('Б${prot.toStringAsFixed(0)} Ж${fat.toStringAsFixed(0)} У${carb.toStringAsFixed(0)}', style: const pw.TextStyle(fontSize: 9))])));
+    widgets.add(pw.SizedBox(height: 12));
+    return widgets;
+  }
+
+  pw.Widget _groupBlock(List<_Diary> g, String timeStr) {
+    switch (g.first.cat) {
+      case _DType.sugar: return pw.TableHelper.fromTextArray(border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
+          headerStyle: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.blue800),
+          cellStyle: const pw.TextStyle(fontSize: 8), cellPadding: const pw.EdgeInsets.all(3),
+          headers: ['Замер сахара ($timeStr)', 'Контекст', 'Заметка'],
+          data: g.map((e) => ['${DateFormat('HH:mm').format(e.dt)} — ${e.sugar!.value.toStringAsFixed(1)} ${e.sugar!.unit}', _contextLabel(e.sugar!.context), e.sugar!.note ?? '']).toList());
+      case _DType.food: return pw.TableHelper.fromTextArray(border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
+          headerStyle: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.brown800),
+          cellStyle: const pw.TextStyle(fontSize: 8), cellPadding: const pw.EdgeInsets.all(3),
+          headers: ['Приём пищи', 'Время', 'Состав', 'Ккал', 'Б', 'Ж', 'У'],
+          data: g.map((e) { if (e.meal != null) { final m = e.meal!;
+            return [m.mealType, DateFormat('HH:mm').format(m.dateTime), m.items.map((p) => '${p.productName} ${p.weightG.round()}г').join(', '),
+              m.totalCalories.round().toString(), m.totalProteins.toStringAsFixed(0), m.totalFats.toStringAsFixed(0), m.totalCarbs.toStringAsFixed(0)];
+          } else { final f = e.food!; return ['Продукт', DateFormat('HH:mm').format(f.dateTime), '${f.product.name} ${f.grams.round()}г',
+            f.calories.round().toString(), f.proteins.toStringAsFixed(0), f.fats.toStringAsFixed(0), f.carbs.toStringAsFixed(0)]; } }).toList());
+      case _DType.med: return pw.TableHelper.fromTextArray(border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
+          headerStyle: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.teal800),
+          cellStyle: const pw.TextStyle(fontSize: 8), cellPadding: const pw.EdgeInsets.all(3),
+          headers: ['Лекарства ($timeStr)', 'Дозировка'],
+          data: g.map((e) { final i = e.medItem!; return [i.productName, '${i.amount} ${i.unit}${(i.dosage != null && i.dosage!.isNotEmpty) ? ' · ${i.dosage}' : ''}']; }).toList());
+    }
+  }
+
+  String _hh(int h) => '${h.toString().padLeft(2, '0')}:00';
+  String _contextLabel(String c) { switch (c) { case 'fasting': return 'Натощак'; case 'before_meal': return 'До еды';
+    case 'after_meal': return 'После еды'; case 'bedtime': return 'Перед сном'; default: return c; } }
+  pw.Widget _statBox(String label, String value) => pw.Column(mainAxisSize: pw.MainAxisSize.min, children: [
+    pw.Text(label, style: pw.TextStyle(fontSize: 8, color: PdfColors.grey700)),
+    pw.Text(value, style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold))]);
+
   Future<pw.Font> _loadFont() async {
-    final fontData = await rootBundle.load('fonts/Roboto-Regular.ttf');
-    return pw.Font.ttf(fontData);
+    for (final path in ['/system/fonts/Roboto-Regular.ttf', '/system/fonts/NotoSans-Regular.ttf', '/system/fonts/DroidSans.ttf']) {
+      try { final f = File(path); if (await f.exists()) { final bytes = await f.readAsBytes();
+        if (bytes.lengthInBytes > 1000 && bytes[0] == 0x00 && bytes[1] == 0x01) return pw.Font.ttf(bytes.buffer.asByteData()); }} catch (_) {} }
+    try { final fd = await rootBundle.load('assets/fonts/Roboto-Regular.ttf');
+      if (fd.lengthInBytes > 1000 && fd.getUint8(0) == 0x00 && fd.getUint8(1) == 0x01) return pw.Font.ttf(fd); } catch (_) {}
+    throw Exception('Шрифт с кириллицей не найден');
   }
 }
+
+enum _DType { sugar, food, med }
+class _Diary { final _DType cat; final DateTime dt; final SugarRecord? sugar; final MealEntry? meal; final FoodEntry? food; final MedicationProductItem? medItem;
+  _Diary(this.cat, this.dt, {this.sugar, this.meal, this.food, this.medItem}); }
+class _Spot { final double x, y; final String label; _Spot({required this.x, required this.y, required this.label}); }
+class _Macro { final double prot, fat, carb; _Macro(this.prot, this.fat, this.carb); }
+class _MacroSpot { final double x, prot, fat, carb; final String label;
+  _MacroSpot({required this.x, required this.prot, required this.fat, required this.carb, required this.label}); }
 
 
 
@@ -2035,20 +2844,18 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../database/database_helper.dart';
 import '../services/local_food_service.dart';
+import '../services/export_service.dart';
 import '../config.dart';
 import '../utils/theme_manager.dart';
 import 'diagnostics_screen.dart';
 import 'sync_screen.dart';
 import 'backup_screen.dart';
 import 'log_viewer_screen.dart';
-
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
-
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
-
 class _SettingsScreenState extends State<SettingsScreen> {
   double _minSugar = 4.0;
   double _maxSugar = 7.0;
@@ -2057,18 +2864,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   double _caloriePerMeal = 800;
   String _sugarUnit = 'mmol/L';
   final LocalFoodService _localFoodService = LocalFoodService();
+  final ExportService _exportService = ExportService();
   bool _isDownloading = false;
   double _downloadProgress = 0.0;
   int? _dbSizeMb;
   bool _dbAvailable = false;
-
   @override
   void initState() {
     super.initState();
     _loadSettings();
     _checkDatabaseStatus();
   }
-
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
@@ -2080,29 +2886,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _sugarUnit = prefs.getString('sugar_unit') ?? 'mmol/L';
     });
   }
-
   Future<void> _saveSugar() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('min_sugar', _minSugar);
     await prefs.setDouble('max_sugar', _maxSugar);
   }
-
   Future<void> _saveCalories() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('calorie_min', _minCalories);
     await prefs.setDouble('calorie_max', _maxCalories);
   }
-
   Future<void> _saveCaloriePerMeal() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('calorie_per_meal', _caloriePerMeal);
   }
-
   Future<void> _saveUnit() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('sugar_unit', _sugarUnit);
   }
-
   Future<void> _checkDatabaseStatus() async {
     final available = await _localFoodService.isDbAvailable();
     int? size;
@@ -2114,7 +2915,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
     }
   }
-
   Future<void> _downloadDatabase() async {
     if (_isDownloading) return;
     final confirm = await showDialog<bool>(
@@ -2166,7 +2966,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) setState(() => _isDownloading = false);
     }
   }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -2200,6 +2999,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     context,
                     MaterialPageRoute(builder: (_) => const BackupScreen()),
                   ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          Text('Отчёт', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.picture_as_pdf, color: Colors.red),
+                  title: const Text('Отчёт в PDF'),
+                  subtitle: const Text('Сводка, графики и дневник за период'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _exportService.showPdfExportDialog(context),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.copy_all),
+                  title: const Text('Удалить дубликаты'),
+                  subtitle: const Text('Очистить повторяющиеся записи сахара и питания'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final confirm = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Удалить дубликаты?'),
+                        content: const Text(
+                          'Будут удалены повторяющиеся записи сахара '
+                          '(одинаковые дата+время+значение+контекст). '
+                          'Лекарства и питание не затрагиваются.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            child: const Text('Отмена'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('Удалить'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirm == true) {
+                      await DatabaseHelper.instance.removeSugarDuplicates();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Дубликаты сахара удалены')),
+                        );
+                      }
+                    }
+                  },
                 ),
               ],
             ),
@@ -2505,6 +3358,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart';
 import '../database/database_helper.dart';
 import '../utils/app_logger.dart';
+import '../services/export_service.dart';
 
 class BackupScreen extends StatefulWidget {
   const BackupScreen({super.key});
@@ -2515,57 +3369,80 @@ class BackupScreen extends StatefulWidget {
 
 class _BackupScreenState extends State<BackupScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
+  final ExportService _exportService = ExportService();
   bool _isExporting = false;
   bool _isImporting = false;
   String? _lastBackupPath;
   String _status = '';
 
+  /// Выбор папки с fallback на Downloads
+  Future<String?> _chooseDir() async {
+    final dir = await FilePicker.platform.getDirectoryPath();
+    return dir ?? '/storage/emulated/0/Download';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('Бэкап данных')),
+      appBar: AppBar(title: const Text('Бэкап и экспорт')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Экспорт
+          Card(
+            color: Colors.blue.shade50,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Icon(Icons.picture_as_pdf, color: Colors.red.shade700),
+                    const SizedBox(width: 8),
+                    Text('Отчёт в PDF', style: theme.textTheme.titleMedium),
+                  ]),
+                  const SizedBox(height: 8),
+                  const Text('Полный отчёт: сводка, графики и дневник за выбранный период.',
+                      style: TextStyle(fontSize: 13, color: Colors.grey)),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: () => _exportService.showPdfExportDialog(context),
+                    icon: const Icon(Icons.picture_as_pdf),
+                    label: const Text('Создать отчёт PDF'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Экспорт данных', style: theme.textTheme.titleMedium),
+                  Text('Экспорт данных (JSON)', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
-                  const Text(
-                    'Создаёт JSON-файл со всеми данными (сахар, питание, ручные продукты) в папке Downloads.',
-                    style: TextStyle(fontSize: 13, color: Colors.grey),
-                  ),
+                  const Text('Создаёт JSON-файл со всеми данными. Можно выбрать папку.',
+                      style: TextStyle(fontSize: 13, color: Colors.grey)),
                   const SizedBox(height: 16),
                   FilledButton.icon(
                     onPressed: _isExporting ? null : _exportBackup,
                     icon: _isExporting
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.download),
-                    label: Text(_isExporting ? 'Экспорт...' : 'Экспортировать'),
+                    label: Text(_isExporting ? 'Экспорт...' : 'Экспортировать JSON'),
                   ),
                   if (_lastBackupPath != null) ...[
                     const SizedBox(height: 12),
-                    Text(
-                      'Последний экспорт: $_lastBackupPath',
-                      style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
-                    ),
+                    Text('Последний экспорт: $_lastBackupPath',
+                        style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
                   ],
                 ],
               ),
             ),
           ),
           const SizedBox(height: 16),
-          // Бэкап products.db
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -2574,10 +3451,8 @@ class _BackupScreenState extends State<BackupScreen> {
                 children: [
                   Text('База продуктов', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
-                  const Text(
-                    'Копирует products.db в папку Downloads. Нужно, если ты хочешь сохранить текущую версию базы продуктов.',
-                    style: TextStyle(fontSize: 13, color: Colors.grey),
-                  ),
+                  const Text('Копирует products.db в выбранную папку.',
+                      style: TextStyle(fontSize: 13, color: Colors.grey)),
                   const SizedBox(height: 16),
                   OutlinedButton.icon(
                     onPressed: _isExporting ? null : _backupProductsDb,
@@ -2589,7 +3464,6 @@ class _BackupScreenState extends State<BackupScreen> {
             ),
           ),
           const SizedBox(height: 16),
-          // Импорт
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -2598,10 +3472,8 @@ class _BackupScreenState extends State<BackupScreen> {
                 children: [
                   Text('Импорт данных', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
-                  const Text(
-                    'Загружает данные из JSON-файла. Существующие записи не удаляются, добавляются только новые.',
-                    style: TextStyle(fontSize: 13, color: Colors.grey),
-                  ),
+                  const Text('Загружает данные из JSON-файла. Существующие записи не удаляются.',
+                      style: TextStyle(fontSize: 13, color: Colors.grey)),
                   const SizedBox(height: 16),
                   OutlinedButton.icon(
                     onPressed: _isImporting ? null : _pickAndImport,
@@ -2613,149 +3485,131 @@ class _BackupScreenState extends State<BackupScreen> {
             ),
           ),
           const SizedBox(height: 16),
-          // Статус
           if (_status.isNotEmpty)
             Card(
               color: _status.contains('Ошибка') ? Colors.red.shade50 : Colors.green.shade50,
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(_status),
-              ),
+              child: Padding(padding: const EdgeInsets.all(16), child: Text(_status)),
             ),
         ],
       ),
     );
   }
 
-  /// Получает список колонок таблицы через PRAGMA
   Future<Set<String>> _getTableColumns(String table) async {
     final db = await _db.database;
     final rows = await db.rawQuery('PRAGMA table_info($table)');
     return rows.map((r) => r['name'] as String).toSet();
   }
 
-  /// Фильтрует мапу, оставляя только колонки, существующие в таблице
-  Future<Map<String, dynamic>> _filterForTable(
-      String table, Map<String, dynamic> data) async {
+  Future<Map<String, dynamic>> _filterForTable(String table, Map<String, dynamic> data) async {
     final columns = await _getTableColumns(table);
     return data..removeWhere((key, _) => !columns.contains(key));
   }
 
   Future<void> _exportBackup() async {
     if (_isExporting) return;
-    setState(() {
-      _isExporting = true;
-      _status = 'Экспорт...';
-    });
+    final targetDir = await _chooseDir();
+    if (targetDir == null) return;
+    setState(() { _isExporting = true; _status = 'Экспорт...'; });
     try {
-      await AppLogger.log('Начинаю экспорт бэкапа');
+      await AppLogger.log('Начинаю экспорт бэкапа в $targetDir');
       final db = await _db.database;
-      // Читаем все данные
+
       final allSugar = await db.query('sugar_records');
       final allMeals = await db.query('meal_entries');
       final allProducts = await db.query('meal_products');
       final allManual = await db.query('manual_products');
-      // Дедупликация сахара по (date_time, value, context)
+      final allMedEntries = await db.query('medication_entries');
+      final allMedProducts = await db.query('medication_products');
+
       final sugarSeen = <String>{};
       final sugarRecords = <Map<String, dynamic>>[];
       for (final record in allSugar) {
         final key = '${record['date_time']}|${record['value']}|${record['context']}';
-        if (!sugarSeen.contains(key)) {
-          sugarSeen.add(key);
-          sugarRecords.add(record);
-        }
+        if (sugarSeen.add(key)) sugarRecords.add(record);
       }
-      // Дедупликация приёмов пищи по (date, meal_type)
       final mealSeen = <String>{};
       final mealEntries = <Map<String, dynamic>>[];
       for (final meal in allMeals) {
         final key = '${meal['date']}|${meal['meal_type']}';
-        if (!mealSeen.contains(key)) {
-          mealSeen.add(key);
-          mealEntries.add(meal);
-        }
+        if (mealSeen.add(key)) mealEntries.add(meal);
       }
-      // Дедупликация продуктов по (meal_id, product_name, weight_g)
       final productSeen = <String>{};
       final mealProducts = <Map<String, dynamic>>[];
       for (final product in allProducts) {
         final key = '${product['meal_id']}|${product['product_name']}|${product['weight_g']}';
-        if (!productSeen.contains(key)) {
-          productSeen.add(key);
-          mealProducts.add(product);
-        }
+        if (productSeen.add(key)) mealProducts.add(product);
       }
-      // Дедупликация ручных продуктов по name
       final manualSeen = <String>{};
       final manualProducts = <Map<String, dynamic>>[];
       for (final product in allManual) {
         final name = product['name'] as String?;
-        if (name != null && !manualSeen.contains(name)) {
-          manualSeen.add(name);
-          manualProducts.add(product);
-        }
+        if (name != null && manualSeen.add(name)) manualProducts.add(product);
       }
+      final medEntrySeen = <String>{};
+      final medEntries = <Map<String, dynamic>>[];
+      for (final entry in allMedEntries) {
+        if (medEntrySeen.add('${entry['date_time']}')) medEntries.add(entry);
+      }
+      final medProductSeen = <String>{};
+      final medProducts = <Map<String, dynamic>>[];
+      for (final product in allMedProducts) {
+        final key = '${product['medication_id']}|${product['product_name']}|${product['amount']}|${product['unit']}|${product['dosage']}';
+        if (medProductSeen.add(key)) medProducts.add(product);
+      }
+
       final backupData = {
-        'version': '1.0',
+        'version': '1.2',
         'export_date': DateTime.now().toIso8601String(),
         'sugar_records': sugarRecords,
         'meal_entries': mealEntries,
         'meal_products': mealProducts,
         'manual_products': manualProducts,
+        'medication_entries': medEntries,
+        'medication_products': medProducts,
       };
+
       final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
-      final downloadsDir = Directory('/storage/emulated/0/Download');
-      if (!await downloadsDir.exists()) {
-        throw Exception('Папка Downloads недоступна');
-      }
+      final dirObj = Directory(targetDir);
+      if (!await dirObj.exists()) throw Exception('Папка недоступна: $targetDir');
       final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-');
-      final backupFile = File('${downloadsDir.path}/sugar_tracker_backup_$timestamp.json');
+      final backupFile = File('$targetDir/sugar_tracker_backup_$timestamp.json');
       await backupFile.writeAsString(jsonString);
+
       setState(() {
         _isExporting = false;
         _lastBackupPath = backupFile.path;
-        _status = '✓ Экспорт завершён (с дедупликацией):\n'
-            'Сахар: ${sugarRecords.length} (из ${allSugar.length})\n'
-            'Приёмы пищи: ${mealEntries.length} (из ${allMeals.length})\n'
-            'Продукты: ${mealProducts.length} (из ${allProducts.length})\n'
-            'Ручные продукты: ${manualProducts.length} (из ${allManual.length})';
+        _status = '✓ Экспорт завершён:\n'
+            'Сахар: ${sugarRecords.length}\nПриёмы пищи: ${mealEntries.length}\n'
+            'Продукты: ${mealProducts.length}\nРучные: ${manualProducts.length}\n'
+            'Приёмы лекарств: ${medEntries.length}\nЛекарства: ${medProducts.length}';
       });
-      await AppLogger.log(
-        'Экспорт завершён: ${backupFile.path} '
-        '(сахар=${sugarRecords.length}/${allSugar.length}, '
-        'приёмы=${mealEntries.length}/${allMeals.length}, '
-        'продукты=${mealProducts.length}/${allProducts.length}, '
-        'ручные=${manualProducts.length}/${allManual.length})',
-        level: 'SUCCESS',
-      );
+      await AppLogger.log('Экспорт завершён: ${backupFile.path}', level: 'SUCCESS');
     } catch (e) {
-      setState(() {
-        _isExporting = false;
-        _status = 'Ошибка экспорта: $e';
-      });
+      setState(() { _isExporting = false; _status = 'Ошибка экспорта: $e'; });
       await AppLogger.log('Ошибка экспорта: $e', level: 'ERROR');
     }
   }
 
   Future<void> _backupProductsDb() async {
+    final targetDir = await _chooseDir();
+    if (targetDir == null) return;
     try {
-      await AppLogger.log('Начинаю бэкап products.db');
+      await AppLogger.log('Начинаю бэкап products.db в $targetDir');
       final dir = await getApplicationDocumentsDirectory();
       final srcFile = File(join(dir.path, 'products.db'));
       if (!await srcFile.exists()) {
         setState(() => _status = 'products.db не найден (база не загружена)');
         return;
       }
-      final downloadsDir = Directory('/storage/emulated/0/Download');
-      if (!await downloadsDir.exists()) {
-        throw Exception('Папка Downloads недоступна');
-      }
+      final dirObj = Directory(targetDir);
+      if (!await dirObj.exists()) throw Exception('Папка недоступна: $targetDir');
       final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-');
-      final dstFile = File(join(downloadsDir.path, 'products_backup_$timestamp.db'));
+      final dstFile = File(join(targetDir, 'products_backup_$timestamp.db'));
       await srcFile.copy(dstFile.path);
       final sizeMb = (await dstFile.length()) / (1024 * 1024);
-      setState(() => _status = '✓ products.db скопирован в Downloads\nРазмер: ${sizeMb.toStringAsFixed(1)} МБ\nПуть: ${dstFile.path}');
-      await AppLogger.log('Бэкап products.db: ${dstFile.path} (${sizeMb.toStringAsFixed(1)} МБ)', level: 'SUCCESS');
+      setState(() => _status = '✓ products.db скопирован\nРазмер: ${sizeMb.toStringAsFixed(1)} МБ\nПуть: ${dstFile.path}');
+      await AppLogger.log('Бэкап products.db: ${dstFile.path}', level: 'SUCCESS');
     } catch (e) {
       setState(() => _status = 'Ошибка бэкапа products.db: $e');
       await AppLogger.log('Ошибка бэкапа products.db: $e', level: 'ERROR');
@@ -2765,18 +3619,13 @@ class _BackupScreenState extends State<BackupScreen> {
   Future<void> _pickAndImport() async {
     try {
       final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['json'],
-        allowMultiple: false,
-      );
+        type: FileType.custom, allowedExtensions: ['json'], allowMultiple: false);
       if (result == null || result.files.isEmpty) {
-        setState(() => _status = 'Импорт отменён');
-        return;
+        setState(() => _status = 'Импорт отменён'); return;
       }
       final filePath = result.files.single.path;
       if (filePath == null) {
-        setState(() => _status = 'Ошибка: путь к файлу не получен');
-        return;
+        setState(() => _status = 'Ошибка: путь к файлу не получен'); return;
       }
       await _importBackup(filePath);
     } catch (e) {
@@ -2787,94 +3636,47 @@ class _BackupScreenState extends State<BackupScreen> {
 
   Future<void> _importBackup(String filePath) async {
     if (_isImporting) return;
-    setState(() {
-      _isImporting = true;
-      _status = 'Импорт...';
-    });
+    setState(() { _isImporting = true; _status = 'Импорт...'; });
     try {
       await AppLogger.log('Начинаю импорт из: $filePath');
       final file = File(filePath);
-      if (!await file.exists()) {
-        throw Exception('Файл не найден: $filePath');
-      }
+      if (!await file.exists()) throw Exception('Файл не найден: $filePath');
       final jsonString = await file.readAsString();
       final data = jsonDecode(jsonString) as Map<String, dynamic>;
-      int importedSugar = 0;
-      int importedMeals = 0;
-      int importedProducts = 0;
-      int importedManual = 0;
+
+      int importedSugar = 0, importedMeals = 0, importedProducts = 0;
+      int importedManual = 0, importedMedEntries = 0, importedMedProducts = 0;
       final db = await _db.database;
-      // Импорт записей сахара
-      if (data['sugar_records'] is List) {
-        for (final raw in data['sugar_records'] as List) {
-          final map = Map<String, dynamic>.from(raw as Map);
-          final id = map['id'] as int?;
-          // Проверяем, существует ли запись с таким id
-          if (id != null && await _db.recordExists('sugar_records', id)) {
-            continue; // Пропускаем — уже есть
+
+      Future<void> importList(String table, String key, void Function() inc) async {
+        if (data[key] is List) {
+          for (final raw in data[key] as List) {
+            final map = Map<String, dynamic>.from(raw as Map);
+            final id = map['id'] as int?;
+            if (id != null && await _db.recordExists(table, id)) continue;
+            final filtered = await _filterForTable(table, map);
+            await db.insert(table, filtered);
+            inc();
           }
-          final filtered = await _filterForTable('sugar_records', map);
-          await db.insert('sugar_records', filtered);
-          importedSugar++;
         }
       }
-      // Импорт приёмов пищи
-      if (data['meal_entries'] is List) {
-        for (final raw in data['meal_entries'] as List) {
-          final map = Map<String, dynamic>.from(raw as Map);
-          final id = map['id'] as int?;
-          if (id != null && await _db.recordExists('meal_entries', id)) {
-            continue;
-          }
-          final filtered = await _filterForTable('meal_entries', map);
-          await db.insert('meal_entries', filtered);
-          importedMeals++;
-        }
-      }
-      // Импорт продуктов в приёмах
-      if (data['meal_products'] is List) {
-        for (final raw in data['meal_products'] as List) {
-          final map = Map<String, dynamic>.from(raw as Map);
-          final id = map['id'] as int?;
-          if (id != null && await _db.recordExists('meal_products', id)) {
-            continue;
-          }
-          final filtered = await _filterForTable('meal_products', map);
-          await db.insert('meal_products', filtered);
-          importedProducts++;
-        }
-      }
-      // Импорт ручных продуктов
-      if (data['manual_products'] is List) {
-        for (final raw in data['manual_products'] as List) {
-          final map = Map<String, dynamic>.from(raw as Map);
-          final id = map['id'] as int?;
-          if (id != null && await _db.recordExists('manual_products', id)) {
-            continue;
-          }
-          final filtered = await _filterForTable('manual_products', map);
-          await db.insert('manual_products', filtered);
-          importedManual++;
-        }
-      }
+
+      await importList('sugar_records', 'sugar_records', () => importedSugar++);
+      await importList('meal_entries', 'meal_entries', () => importedMeals++);
+      await importList('meal_products', 'meal_products', () => importedProducts++);
+      await importList('manual_products', 'manual_products', () => importedManual++);
+      await importList('medication_entries', 'medication_entries', () => importedMedEntries++);
+      await importList('medication_products', 'medication_products', () => importedMedProducts++);
+
       setState(() {
         _isImporting = false;
-        _status = '✓ Импорт завершён:\n'
-            'Сахар: $importedSugar\n'
-            'Приёмы пищи: $importedMeals\n'
-            'Продукты в приёмах: $importedProducts\n'
-            'Ручные продукты: $importedManual';
+        _status = '✓ Импорт завершён:\nСахар: $importedSugar\nПриёмы пищи: $importedMeals\n'
+            'Продукты: $importedProducts\nРучные: $importedManual\n'
+            'Приёмы лекарств: $importedMedEntries\nЛекарства: $importedMedProducts';
       });
-      await AppLogger.log(
-        'Импорт завершён: сахар=$importedSugar, приёмы=$importedMeals, '
-        'продукты=$importedProducts, ручные=$importedManual',
-        level: 'SUCCESS',
-      );
+      await AppLogger.log('Импорт завершён', level: 'SUCCESS');
     } catch (e) {
-      setState(() {
-        _isImporting = false;
-        _status = 'Ошибка импорта: $e';
-      });
+      setState(() { _isImporting = false; _status = 'Ошибка импорта: $e'; });
       await AppLogger.log('Ошибка импорта: $e', level: 'ERROR');
     }
   }
@@ -3620,6 +4422,7 @@ class _SplashScreenState extends State<SplashScreen> {
 ФАЙЛ: /home/fagot/sugar-food-app/lib/screens/add_meal_screen.dart
 ========================================================
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/meal_entry.dart';
 import '../database/database_helper.dart';
 import '../widgets/food_search_delegate.dart';
@@ -3641,8 +4444,8 @@ class _AddMealScreenState extends State<AddMealScreen> {
   final List<MealProductItem> _items = [];
   bool _isLoading = false;
   bool _isEditing = false;
-
-  static const mealTypes = [
+  
+  static const List<String> _defaultMealTypes = [
     'Завтрак',
     'Второй завтрак',
     'Обед',
@@ -3650,16 +4453,106 @@ class _AddMealScreenState extends State<AddMealScreen> {
     'Ужин',
     'Перекус',
   ];
+  
+  List<String> _mealTypes = [];
+  static const String _customTypesKey = 'custom_meal_types';
 
   @override
   void initState() {
     super.initState();
     _selectedDateTime = widget.initialDateTime ?? DateTime.now();
+    _mealType = _getDefaultMealType(_selectedDateTime);
+    
     if (widget.editMeal != null) {
       _isEditing = true;
       _mealType = widget.editMeal!.mealType;
       _selectedDateTime = widget.editMeal!.dateTime;
       _items.addAll(widget.editMeal!.items);
+    }
+    
+    // Инициализируем список сразу, чтобы UI не мерцал
+    _mealTypes = List.from(_defaultMealTypes);
+    if (!_mealTypes.contains(_mealType)) {
+      _mealTypes.add(_mealType);
+    }
+    
+    _loadCustomTypes();
+  }
+
+  String _getDefaultMealType(DateTime dt) {
+    if (dt.hour < 12) return 'Завтрак';
+    if (dt.hour < 17) return 'Обед';
+    return 'Ужин';
+  }
+
+  Future<void> _loadCustomTypes() async {
+    final prefs = await SharedPreferences.getInstance();
+    final customTypes = prefs.getStringList(_customTypesKey) ?? [];
+    final allTypes = [..._defaultMealTypes, ...customTypes];
+    
+    // Если редактируем старую запись с кастомным типом, которого нет в списке
+    if (widget.editMeal != null && !allTypes.contains(widget.editMeal!.mealType)) {
+      allTypes.add(widget.editMeal!.mealType);
+    }
+    if (!allTypes.contains(_mealType)) {
+      allTypes.add(_mealType);
+    }
+
+    if (mounted) {
+      setState(() {
+        _mealTypes = allTypes;
+      });
+    }
+  }
+
+  Future<void> _addCustomMealType() async {
+    final controller = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Новый тип приема пищи'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: 'Название типа',
+            hintText: 'Например: Бранч',
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final text = controller.text.trim();
+              if (text.isNotEmpty) {
+                Navigator.pop(ctx, text);
+              }
+            },
+            child: const Text('Добавить'),
+          ),
+        ],
+      ),
+    );
+
+    if (result != null && result.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      final customTypes = prefs.getStringList(_customTypesKey) ?? [];
+      if (!customTypes.contains(result) && !_defaultMealTypes.contains(result)) {
+        customTypes.add(result);
+        await prefs.setStringList(_customTypesKey, customTypes);
+      }
+      
+      if (mounted) {
+        setState(() {
+          if (!_mealTypes.contains(result)) {
+            _mealTypes.add(result);
+          }
+          _mealType = result;
+        });
+      }
     }
   }
 
@@ -3669,6 +4562,7 @@ class _AddMealScreenState extends State<AddMealScreen> {
     final totalProteins = _items.fold(0.0, (s, i) => s + i.proteins);
     final totalFats = _items.fold(0.0, (s, i) => s + i.fats);
     final totalCarbs = _items.fold(0.0, (s, i) => s + i.carbs);
+
     return Scaffold(
       appBar: AppBar(
         title: Text(_isEditing ? 'Редактировать приём пищи' : 'Добавить приём пищи'),
@@ -3678,15 +4572,31 @@ class _AddMealScreenState extends State<AddMealScreen> {
           Padding(
             padding: const EdgeInsets.all(16),
             child: DropdownButtonFormField<String>(
-              value: _mealType,
+              value: _mealTypes.contains(_mealType) ? _mealType : null,
               decoration: const InputDecoration(
-                labelText: 'Тип приёма пищи',
+                labelText: 'Тип приема пищи',
                 border: OutlineInputBorder(),
               ),
-              items: mealTypes
-                  .map((t) => DropdownMenuItem(value: t, child: Text(t)))
-                  .toList(),
-              onChanged: (v) => setState(() => _mealType = v!),
+              items: [
+                ..._mealTypes.map((t) => DropdownMenuItem(value: t, child: Text(t))),
+                const DropdownMenuItem(
+                  value: '__add_new__',
+                  child: Row(
+                    children: [
+                      Icon(Icons.add_circle_outline, size: 20),
+                      SizedBox(width: 8),
+                      Text('Добавить свой тип...'),
+                    ],
+                  ),
+                ),
+              ],
+              onChanged: (v) async {
+                if (v == '__add_new__') {
+                  await _addCustomMealType();
+                } else if (v != null) {
+                  setState(() => _mealType = v);
+                }
+              },
             ),
           ),
           Padding(
@@ -3852,6 +4762,7 @@ class _AddMealScreenState extends State<AddMealScreen> {
       delegate: FoodSearchDelegate(),
     );
     if (product == null) return;
+
     if (product.isManual && product.name.isEmpty) {
       final result = await showDialog<Map<String, dynamic>>(
         context: context,
@@ -4085,6 +4996,7 @@ class _ManualProductDialogWidget extends StatelessWidget {
     final fatC = TextEditingController();
     final carbC = TextEditingController();
     final sugC = TextEditingController();
+
     return AlertDialog(
       title: const Text('Добавить продукт'),
       content: SingleChildScrollView(
@@ -4279,6 +5191,11 @@ class _SummaryScreenState extends State<SummaryScreen> {
   List<FlSpot> _calorieSpots = [];
   double _calorieMaxDays = 1;
 
+  // Данные для почасового графика сахара
+  final Map<int, double> _hourlySugarAvg = {};
+  final Map<int, int> _hourlySugarCount = {};
+  double _hourlyYMax = 0;
+
   @override
   void initState() {
     super.initState();
@@ -4315,8 +5232,10 @@ class _SummaryScreenState extends State<SummaryScreen> {
       _minSugarRange = prefs.getDouble('min_sugar') ?? 4.0;
       _maxSugarRange = prefs.getDouble('max_sugar') ?? 7.0;
     } catch (_) {}
+
     final start = _range.start;
     final end = _range.end;
+
     List<SugarRecord> sugarRecords = [];
     try {
       final all = await _db.getSugarRecords();
@@ -4326,6 +5245,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     } catch (e) {
       print('[Summary] Ошибка загрузки сахара: $e');
     }
+
     List<MealEntry> meals = [];
     try {
       final all = await _db.getAllMealEntries();
@@ -4335,6 +5255,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     } catch (e) {
       print('[Summary] Ошибка загрузки питания: $e');
     }
+
     double avgSugar = 0, minSugar = 0, maxSugar = 0;
     int sugarInNormal = 0;
     if (sugarRecords.isNotEmpty) {
@@ -4345,6 +5266,23 @@ class _SummaryScreenState extends State<SummaryScreen> {
       sugarInNormal =
           values.where((v) => v >= _minSugarRange && v <= _maxSugarRange).length;
     }
+
+    // Почасовая агрегация сахара
+    final hourSums = <int, double>{};
+    final hourCounts = <int, int>{};
+    for (final r in sugarRecords) {
+      final hour = r.dateTime.hour;
+      hourSums[hour] = (hourSums[hour] ?? 0) + r.value;
+      hourCounts[hour] = (hourCounts[hour] ?? 0) + 1;
+    }
+    final hourlyAvg = <int, double>{};
+    double hourlyYMax = 0;
+    for (final entry in hourSums.entries) {
+      final avg = entry.value / hourCounts[entry.key]!;
+      hourlyAvg[entry.key] = avg;
+      if (avg > hourlyYMax) hourlyYMax = avg;
+    }
+
     final mealsByDay = <String, List<MealEntry>>{};
     for (final meal in meals) {
       final key =
@@ -4359,8 +5297,10 @@ class _SummaryScreenState extends State<SummaryScreen> {
           entry.value.fold(0.0, (sum, meal) => sum + meal.totalCalories);
       final dayProteins =
           entry.value.fold(0.0, (sum, meal) => sum + meal.totalProteins);
-      final dayFats = entry.value.fold(0.0, (sum, meal) => sum + meal.totalFats);
-      final dayCarbs = entry.value.fold(0.0, (sum, meal) => sum + meal.totalCarbs);
+      final dayFats =
+          entry.value.fold(0.0, (sum, meal) => sum + meal.totalFats);
+      final dayCarbs =
+          entry.value.fold(0.0, (sum, meal) => sum + meal.totalCarbs);
       calorieByDay[entry.key] = dayCalories;
       totalCalories += dayCalories;
       totalProteins += dayProteins;
@@ -4387,6 +5327,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
       final x = date.difference(start).inDays.toDouble();
       spots.add(FlSpot(x, calorieByDay[key]!));
     }
+
     if (mounted) {
       setState(() {
         _sugarRecords = sugarRecords;
@@ -4403,6 +5344,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
         _daysWithinCalorieGoal = daysWithinGoal;
         _calorieSpots = spots;
         _calorieMaxDays = periodDays;
+        _hourlySugarAvg
+          ..clear()
+          ..addAll(hourlyAvg);
+        _hourlySugarCount
+          ..clear()
+          ..addAll(hourCounts);
+        _hourlyYMax = hourlyYMax;
         _isLoading = false;
       });
     }
@@ -4446,9 +5394,11 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     _buildSugarStatsCard(theme),
                     const SizedBox(height: 16),
                     SugarGraph(
-                        records: _sugarRecords,
-                        minRange: _minSugarRange,
-                        maxRange: _maxSugarRange),
+                      records: _sugarRecords,
+                      minRange: _minSugarRange,
+                      maxRange: _maxSugarRange),
+                    const SizedBox(height: 24),
+                    _buildHourlySugarGraph(theme),
                     const SizedBox(height: 24),
                   ],
                   if (_daysWithMeals > 0) ...[
@@ -4473,8 +5423,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
                             const Text('Нет данных за выбранный период'),
                             const SizedBox(height: 8),
                             Text('Добавьте записи о сахаре и питании',
-                                style:
-                                    TextStyle(color: theme.disabledColor)),
+                                style: TextStyle(color: theme.disabledColor)),
                           ],
                         ),
                       ),
@@ -4482,6 +5431,136 @@ class _SummaryScreenState extends State<SummaryScreen> {
                 ],
               ),
             ),
+    );
+  }
+
+  /// Почасовой график сахара: X = 0..23 часа, Y = среднее значение
+  Widget _buildHourlySugarGraph(ThemeData theme) {
+    if (_hourlySugarAvg.isEmpty) return const SizedBox.shrink();
+
+    final spots = <FlSpot>[];
+    for (int h = 0; h < 24; h++) {
+      if (_hourlySugarAvg.containsKey(h)) {
+        spots.add(FlSpot(h.toDouble(), _hourlySugarAvg[h]!));
+      }
+    }
+
+    double yMin = _hourlySugarAvg.values.reduce((a, b) => a < b ? a : b);
+    double yMax = _hourlySugarAvg.values.reduce((a, b) => a > b ? a : b);
+    final yPad = ((yMax - yMin).abs() < 1 ? 1.0 : (yMax - yMin) * 0.2);
+    yMin = (yMin - yPad).clamp(0.0, double.infinity);
+    yMax = yMax + yPad;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('Сахар по часам суток', style: theme.textTheme.titleMedium),
+            const SizedBox(width: 8),
+            Icon(Icons.schedule, size: 18, color: Colors.grey.shade600),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Среднее значение сахара в каждый час за выбранный период',
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 220,
+          child: LineChart(
+            LineChartData(
+              gridData: FlGridData(
+                show: true,
+                drawHorizontalLine: true,
+                drawVerticalLine: true,
+                verticalInterval: 3,
+              ),
+              titlesData: FlTitlesData(
+                leftTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 40,
+                    getTitlesWidget: (value, meta) => Text(
+                      value.toStringAsFixed(1),
+                      style: const TextStyle(fontSize: 10),
+                    ),
+                  ),
+                ),
+                bottomTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 30,
+                    interval: 3,
+                    getTitlesWidget: (value, meta) {
+                      final hour = value.round();
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          '${hour.toString().padLeft(2, '0')}:00',
+                          style: const TextStyle(fontSize: 9),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              borderData: FlBorderData(show: false),
+              minX: 0,
+              maxX: 23,
+              minY: yMin,
+              maxY: yMax,
+              lineTouchData: LineTouchData(
+                touchTooltipData: LineTouchTooltipData(
+                  getTooltipItems: (touchedSpots) => touchedSpots
+                      .map((spot) {
+                        final hour = spot.x.round();
+                        final avg = spot.y;
+                        final count = _hourlySugarCount[hour] ?? 0;
+                        return LineTooltipItem(
+                          '${hour.toString().padLeft(2, '0')}:00\n'
+                          'Среднее: ${avg.toStringAsFixed(2)}\n'
+                          'Записей: $count',
+                          const TextStyle(color: Colors.white, fontSize: 12),
+                        );
+                      })
+                      .toList(),
+                ),
+              ),
+              lineBarsData: [
+                LineChartBarData(
+                  spots: spots,
+                  isCurved: true,
+                  curveSmoothness: 0.25,
+                  color: Colors.purple.shade600,
+                  barWidth: 3,
+                  isStrokeCapRound: true,
+                  dotData: FlDotData(
+                    show: true,
+                    getDotPainter: (spot, percent, barData, index) {
+                      final v = spot.y;
+                      final isNormal = v >= _minSugarRange && v <= _maxSugarRange;
+                      return FlDotCirclePainter(
+                        radius: 4,
+                        color: isNormal ? Colors.green : Colors.red,
+                        strokeWidth: 1,
+                        strokeColor: Colors.white,
+                      );
+                    },
+                  ),
+                  belowBarData: BarAreaData(
+                    show: true,
+                    color: Colors.purple.withOpacity(0.08),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -4517,8 +5596,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-                '$_sugarInNormal из $_sugarTotal измерений в диапазоне ${_minSugarRange.toStringAsFixed(1)}–${_maxSugarRange.toStringAsFixed(1)}',
-                style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+              '$_sugarInNormal из $_sugarTotal измерений в диапазоне ${_minSugarRange.toStringAsFixed(1)}–${_maxSugarRange.toStringAsFixed(1)}',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
           ],
         ),
       ),
@@ -4542,9 +5621,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('${_avgCalories.round()}',
                     style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.orange)),
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.orange)),
               ],
             ),
             const SizedBox(height: 12),
@@ -4576,8 +5655,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('$goalPercent%',
                     style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: goalPercent >= 70 ? Colors.green : Colors.orange)),
+                      fontWeight: FontWeight.bold,
+                      color: goalPercent >= 70 ? Colors.green : Colors.orange)),
               ],
             ),
           ],
@@ -4603,9 +5682,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
           child: LineChart(
             LineChartData(
               gridData: FlGridData(
-                  show: true,
-                  drawHorizontalLine: true,
-                  drawVerticalLine: false),
+                show: true,
+                drawHorizontalLine: true,
+                drawVerticalLine: false),
               titlesData: FlTitlesData(
                 leftTitles: AxisTitles(
                   sideTitles: SideTitles(
@@ -4695,12 +5774,782 @@ class _SummaryScreenState extends State<SummaryScreen> {
 
 
 ========================================================
+ФАЙЛ: /home/fagot/sugar-food-app/lib/screens/add_medication_screen.dart
+========================================================
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/medication_entry.dart';
+import '../database/database_helper.dart';
+import '../widgets/medication_search_delegate.dart';
+
+class AddMedicationScreen extends StatefulWidget {
+  final DateTime? initialDateTime;
+  final MedicationEntry? editEntry;
+
+  const AddMedicationScreen({super.key, this.initialDateTime, this.editEntry});
+
+  @override
+  State<AddMedicationScreen> createState() => _AddMedicationScreenState();
+}
+
+class _AddMedicationScreenState extends State<AddMedicationScreen> {
+  final _db = DatabaseHelper.instance;
+  late DateTime _selectedDateTime;
+  final List<MedicationProductItem> _items = [];
+  bool _isLoading = false;
+  bool _isEditing = false;
+
+  static const List<String> _defaultUnits = [
+    'таблетка', 'капсула', 'мл', 'мг', 'ЕД', 'капля',
+    'ампула', 'шт', 'упаковка', 'доза',
+  ];
+
+  List<String> _units = [];
+  static const String _customUnitsKey = 'custom_medication_units';
+
+  static final RegExp _dosageRegex = RegExp(
+    r'\b(\d+(?:[.,]\d+)?)\s*(мг|мкг|мл|ЕД|МЕ|г|%)\b',
+    caseSensitive: false,
+  );
+
+  List<String> _extractDosages(String text) {
+    if (text.isEmpty) return [];
+    final result = <String>[];
+    for (final m in _dosageRegex.allMatches(text)) {
+      final numPart = m.group(1)!.replaceAll(',', '.');
+      final unitPart = m.group(2)!.toLowerCase();
+      final normalized = '$numPart $unitPart';
+      if (!result.contains(normalized)) result.add(normalized);
+    }
+    return result;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedDateTime = widget.initialDateTime ?? DateTime.now();
+    _units = List.from(_defaultUnits);
+
+    if (widget.editEntry != null) {
+      _selectedDateTime = widget.editEntry!.dateTime;
+      _items.addAll(widget.editEntry!.items);
+      _isEditing = widget.editEntry!.id != null;
+    }
+
+    _loadCustomUnits();
+  }
+
+  Future<void> _loadCustomUnits() async {
+    final prefs = await SharedPreferences.getInstance();
+    final customUnits = prefs.getStringList(_customUnitsKey) ?? [];
+    if (mounted) {
+      setState(() {
+        _units = [..._defaultUnits, ...customUnits];
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_isEditing ? 'Редактировать приём' : 'Добавить приём лекарств'),
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => _selectDate(context),
+                    icon: const Icon(Icons.calendar_today),
+                    label: Text(
+                      '${_selectedDateTime.day.toString().padLeft(2, '0')}.${_selectedDateTime.month.toString().padLeft(2, '0')}.${_selectedDateTime.year}',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => _selectTime(context),
+                    icon: const Icon(Icons.access_time),
+                    label: Text(
+                      '${_selectedDateTime.hour.toString().padLeft(2, '0')}:${_selectedDateTime.minute.toString().padLeft(2, '0')}',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: _items.isEmpty
+                ? const Center(child: Text('Нет добавленных лекарств'))
+                : ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    itemCount: _items.length,
+                    itemBuilder: (ctx, idx) {
+                      final item = _items[idx];
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        child: ListTile(
+                          title: Text(item.productName, maxLines: 2, overflow: TextOverflow.ellipsis),
+                          subtitle: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (item.mnn != null && item.mnn!.isNotEmpty)
+                                Text('МНН: ${item.mnn}', style: const TextStyle(fontSize: 12)),
+                              Text(
+                                '${item.amount} ${item.unit}'
+                                '${(item.dosage != null && item.dosage!.isNotEmpty) ? ' · ${item.dosage}' : ''}',
+                                style: const TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                            ],
+                          ),
+                          trailing: IconButton(
+                            icon: const Icon(Icons.delete, size: 20),
+                            onPressed: () => setState(() => _items.removeAt(idx)),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: OutlinedButton.icon(
+              onPressed: () => _addMedication(context),
+              icon: const Icon(Icons.add),
+              label: const Text('Добавить лекарство'),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+            child: Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _isLoading ? null : () => Navigator.pop(context),
+                    child: const Text('Отмена'),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: (_items.isEmpty || _isLoading) ? null : () => _save(context),
+                    child: _isLoading
+                        ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                        : Text(_isEditing ? 'Сохранить изменения' : 'Сохранить'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _selectDate(BuildContext context) async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDateTime,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2030),
+    );
+    if (picked != null) {
+      setState(() {
+        _selectedDateTime = DateTime(
+          picked.year, picked.month, picked.day,
+          _selectedDateTime.hour, _selectedDateTime.minute,
+        );
+      });
+    }
+  }
+
+  Future<void> _selectTime(BuildContext context) async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(_selectedDateTime),
+    );
+    if (picked != null) {
+      setState(() {
+        _selectedDateTime = DateTime(
+          _selectedDateTime.year, _selectedDateTime.month, _selectedDateTime.day,
+          picked.hour, picked.minute,
+        );
+      });
+    }
+  }
+
+  Future<void> _addMedication(BuildContext context) async {
+    final drug = await showSearch<Map<String, dynamic>?>(
+      context: context,
+      delegate: MedicationSearchDelegate(),
+    );
+    if (drug == null) return;
+    await _showDosageDialog(context, drug);
+  }
+
+  /// Модалка с полным описанием формы выпуска
+  void _showFullDosageForm(BuildContext context, String title, String fullText) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        initialChildSize: 0.6,
+        minChildSize: 0.3,
+        maxChildSize: 0.9,
+        expand: false,
+        builder: (context, scrollController) => Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: Colors.grey.shade300)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: Theme.of(context).textTheme.titleMedium,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.copy),
+                    tooltip: 'Скопировать',
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: fullText));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Скопировано'), duration: Duration(seconds: 1)),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: SingleChildScrollView(
+                controller: scrollController,
+                padding: const EdgeInsets.all(16),
+                child: SelectableText(
+                  fullText,
+                  style: const TextStyle(fontSize: 14, height: 1.4),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showDosageDialog(BuildContext context, Map<String, dynamic> drug) async {
+    final tradeName = drug['trade_name'] as String? ?? '';
+    final dosageForm = drug['dosage_form'] as String? ?? '';
+    final extracted = _extractDosages(dosageForm);
+
+    String? lastDosage;
+    try {
+      lastDosage = await _db.getLastMedicationDosage(tradeName);
+    } catch (_) {}
+    final initialDosage = lastDosage ?? (extracted.length == 1 ? extracted.first : '');
+
+    final amountController = TextEditingController(text: '1');
+    final dosageController = TextEditingController(text: initialDosage);
+    String selectedUnit = _units.isNotEmpty ? _units.first : 'таблетка';
+
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setStateDialog) => AlertDialog(
+          title: Text(tradeName),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (drug['mnn'] != null && (drug['mnn'] as String).isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text('МНН: ${drug['mnn']}', style: const TextStyle(fontSize: 13)),
+                  ),
+                if (dosageForm.isNotEmpty) ...[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Форма выпуска:',
+                          style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.info_outline, size: 18),
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(),
+                        tooltip: 'Показать полностью',
+                        onPressed: () {
+                          Navigator.pop(ctx); // закрываем диалог дозировки
+                          _showFullDosageForm(context, tradeName, dosageForm);
+                        },
+                      ),
+                    ],
+                  ),
+                  Text(
+                    dosageForm,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (extracted.isNotEmpty) ...[
+                  const Text('Доступные дозировки:',
+                      style: TextStyle(fontSize: 12, color: Colors.grey)),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: extracted.map((d) {
+                      final selected = dosageController.text.trim() == d;
+                      return ChoiceChip(
+                        label: Text(d),
+                        selected: selected,
+                        onSelected: (_) {
+                          setStateDialog(() {
+                            dosageController.text = d;
+                          });
+                        },
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                TextField(
+                  controller: amountController,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Количество',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  value: _units.contains(selectedUnit) ? selectedUnit : null,
+                  decoration: const InputDecoration(
+                    labelText: 'Единица измерения',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: _units.map((u) => DropdownMenuItem(value: u, child: Text(u))).toList(),
+                  onChanged: (v) => setStateDialog(() => selectedUnit = v!),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: dosageController,
+                  decoration: const InputDecoration(
+                    labelText: 'Дозировка (необязательно)',
+                    hintText: 'Например: 10 мг',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextButton.icon(
+                  onPressed: () async {
+                    final customUnit = await _addCustomUnit(context);
+                    if (customUnit != null) {
+                      setStateDialog(() {
+                        _units.add(customUnit);
+                        selectedUnit = customUnit;
+                      });
+                    }
+                  },
+                  icon: const Icon(Icons.add),
+                  label: const Text('Добавить свою единицу'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final amount = double.tryParse(amountController.text);
+                if (amount != null && amount > 0) {
+                  Navigator.pop(ctx, {
+                    'amount': amount,
+                    'unit': selectedUnit,
+                    'dosage': dosageController.text.trim(),
+                  });
+                }
+              },
+              child: const Text('Добавить'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (result != null) {
+      setState(() {
+        _items.add(MedicationProductItem(
+          productName: tradeName,
+          mnn: drug['mnn'] as String?,
+          dosageForm: dosageForm,
+          amount: result['amount'] as double,
+          unit: result['unit'] as String,
+          dosage: (result['dosage'] as String).isEmpty ? null : result['dosage'] as String,
+        ));
+      });
+    }
+  }
+
+  Future<String?> _addCustomUnit(BuildContext context) async {
+    final controller = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Новая единица измерения'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: 'Название',
+            hintText: 'Например: шприц',
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          FilledButton(
+            onPressed: () {
+              final text = controller.text.trim();
+              if (text.isNotEmpty) Navigator.pop(ctx, text);
+            },
+            child: const Text('Добавить'),
+          ),
+        ],
+      ),
+    );
+
+    if (result != null && result.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      final customUnits = prefs.getStringList(_customUnitsKey) ?? [];
+      if (!customUnits.contains(result) && !_defaultUnits.contains(result)) {
+        customUnits.add(result);
+        await prefs.setStringList(_customUnitsKey, customUnits);
+      }
+    }
+    return result;
+  }
+
+  Future<void> _save(BuildContext context) async {
+    setState(() => _isLoading = true);
+    try {
+      if (_isEditing && widget.editEntry != null && widget.editEntry!.id != null) {
+        await _db.updateMedicationEntry(MedicationEntry(
+          id: widget.editEntry!.id,
+          dateTime: _selectedDateTime,
+          items: List.from(_items),
+        ));
+      } else {
+        await _db.insertMedicationEntry(MedicationEntry(
+          dateTime: _selectedDateTime,
+          items: List.from(_items),
+        ));
+      }
+
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(_isEditing ? 'Приём обновлён' : 'Приём сохранён')),
+        );
+        Navigator.pop(context, true);
+      }
+    } catch (e) {
+      print('Ошибка сохранения: $e');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+}
+
+
+
+========================================================
+ФАЙЛ: /home/fagot/sugar-food-app/lib/screens/medication_screen.dart
+========================================================
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import '../models/medication_entry.dart';
+import '../database/database_helper.dart';
+import 'add_medication_screen.dart';
+
+class MedicationScreen extends StatefulWidget {
+  const MedicationScreen({super.key});
+
+  @override
+  State<MedicationScreen> createState() => _MedicationScreenState();
+}
+
+class _MedicationScreenState extends State<MedicationScreen> {
+  final DatabaseHelper _db = DatabaseHelper.instance;
+  List<MedicationEntry> _allEntries = [];
+  bool _isLoading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadData();
+  }
+
+  Future<void> _loadData() async {
+    setState(() => _isLoading = true);
+    try {
+      final entries = await _db.getAllMedicationEntries();
+      if (mounted) {
+        setState(() {
+          _allEntries = entries;
+          _isLoading = false;
+        });
+      }
+    } catch (e) {
+      print('[MedicationScreen] ОШИБКА: $e');
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  String _dateKey(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  List<MedicationEntry> _entriesOn(DateTime date) {
+    final key = _dateKey(date);
+    return _allEntries.where((e) => _dateKey(e.dateTime) == key).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+
+    final dateSet = <String>{};
+    for (final e in _allEntries) dateSet.add(_dateKey(e.dateTime));
+    final sortedDates = dateSet.toList()..sort((a, b) => b.compareTo(a));
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Лекарства'),
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => _addMedication(context),
+        child: const Icon(Icons.add),
+      ),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : RefreshIndicator(
+              onRefresh: _loadData,
+              child: sortedDates.isEmpty
+                  ? ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        Center(
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 40),
+                            child: Column(
+                              children: [
+                                Icon(Icons.medication, size: 48, color: theme.disabledColor),
+                                const SizedBox(height: 16),
+                                const Text('Нет записей'),
+                                const SizedBox(height: 8),
+                                Text('Нажмите + чтобы добавить',
+                                    style: TextStyle(color: theme.disabledColor)),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.all(16),
+                      itemCount: sortedDates.length,
+                      itemBuilder: (context, index) {
+                        final key = sortedDates[index];
+                        final parts = key.split('-');
+                        final date = DateTime(
+                            int.parse(parts[0]),
+                            int.parse(parts[1]),
+                            int.parse(parts[2]));
+                        final entries = _entriesOn(date);
+                        final isToday = key == _dateKey(today);
+
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Text(
+                                isToday
+                                    ? 'Сегодня ${DateFormat('dd.MM.yyyy').format(date)}'
+                                    : DateFormat('dd.MM.yyyy EEEE', 'ru').format(date),
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                  color: isToday ? theme.colorScheme.primary : null,
+                                ),
+                              ),
+                            ),
+                            ...entries.map((e) => _buildMedicationCard(theme, e)),
+                            const SizedBox(height: 16),
+                          ],
+                        );
+                      },
+                    ),
+            ),
+    );
+  }
+
+  Widget _buildMedicationCard(ThemeData theme, MedicationEntry entry) {
+    final time = DateFormat('HH:mm').format(entry.dateTime);
+    final items = entry.items;
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      child: InkWell(
+        onTap: () => _editMedication(entry),
+        onLongPress: () => _duplicateToNewForm(entry),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 4,
+                    height: 20,
+                    decoration: BoxDecoration(
+                      color: Colors.blue.shade400,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      time,
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline, size: 20),
+                    onPressed: () => _deleteMedication(entry),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              if (items.isEmpty)
+                Text('Нет лекарств', style: TextStyle(color: Colors.grey.shade600, fontSize: 13))
+              else
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ...items.map((item) => Padding(
+                          padding: const EdgeInsets.only(bottom: 2),
+                          child: Text(
+                            '• ${item.productName} — ${item.amount} ${item.unit}'
+                            '${(item.dosage != null && item.dosage!.isNotEmpty) ? ' · ${item.dosage}' : ''}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
+                          ),
+                        )),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _duplicateToNewForm(MedicationEntry entry) async {
+    final draftEntry = MedicationEntry(
+      id: null,
+      dateTime: DateTime.now(),
+      items: entry.items.map((item) => MedicationProductItem(
+        productName: item.productName,
+        mnn: item.mnn,
+        dosageForm: item.dosageForm,
+        amount: item.amount,
+        unit: item.unit,
+        dosage: item.dosage,
+      )).toList(),
+    );
+
+    final result = await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => AddMedicationScreen(editEntry: draftEntry)),
+    );
+    if (result == true) _loadData();
+  }
+
+  Future<void> _addMedication(BuildContext context) async {
+    final result = await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => AddMedicationScreen(initialDateTime: DateTime.now())),
+    );
+    if (result == true) _loadData();
+  }
+
+  Future<void> _editMedication(MedicationEntry entry) async {
+    final result = await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => AddMedicationScreen(editEntry: entry)),
+    );
+    if (result == true) _loadData();
+  }
+
+  Future<void> _deleteMedication(MedicationEntry entry) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Удалить приём?'),
+        content: Text('Удалить приём лекарств от ${DateFormat('dd.MM.yyyy HH:mm').format(entry.dateTime)}?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Удалить')),
+        ],
+      ),
+    );
+    if (confirmed == true && entry.id != null) {
+      await _db.deleteMedicationEntry(entry.id!);
+      _loadData();
+    }
+  }
+}
+
+
+
+========================================================
 ФАЙЛ: /home/fagot/sugar-food-app/lib/main.dart
 ========================================================
 import 'package:flutter/material.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'screens/sugar_diary_screen.dart';
 import 'screens/food_screen.dart';
+import 'screens/medication_screen.dart';
 import 'screens/summary_screen.dart';
 import 'screens/settings_screen.dart';
 import 'services/sync_service.dart';
@@ -4789,6 +6638,7 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
         children: const [
           SugarDiaryScreen(),
           FoodScreen(),
+          MedicationScreen(),
           SummaryScreen(),
           SettingsScreen(),
         ],
@@ -4806,6 +6656,11 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
             icon: Icon(Icons.restaurant_outlined),
             selectedIcon: Icon(Icons.restaurant),
             label: 'Питание',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.medication_outlined),
+            selectedIcon: Icon(Icons.medication),
+            label: 'Лекарства',
           ),
           NavigationDestination(
             icon: Icon(Icons.today_outlined),
@@ -4830,24 +6685,24 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
 ========================================================
 import '../utils/app_logger.dart';
 import 'dart:async';
-import 'dart:io';
-import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
+import 'package:sqflite/sqflite.dart' as sqflite;
 import '../models/sugar_record.dart';
 import '../models/food_entry.dart';
 import '../models/food_product.dart';
 import '../models/meal_entry.dart';
+import '../models/medication_entry.dart';
 
 class DatabaseHelper {
   static final DatabaseHelper _instance = DatabaseHelper._internal();
   factory DatabaseHelper() => _instance;
   DatabaseHelper._internal();
   static DatabaseHelper get instance => _instance;
+
   static Database? _database;
   static const String _dbName = 'sugar_tracker.db';
 
-  // ---- Стрим изменений для реактивных экранов (Сводка и др.) ----
   final StreamController<void> _changesController =
       StreamController<void>.broadcast();
   Stream<void> get changes => _changesController.stream;
@@ -4862,14 +6717,9 @@ class DatabaseHelper {
   }
 
   Future<Database> _initDatabase() async {
-    final dbPath = await getDatabasesPath();
+    final dbPath = await sqflite.getDatabasesPath();
     final path = join(dbPath, _dbName);
-    return openDatabase(
-      path,
-      version: 13,
-      onCreate: _onCreate,
-      onUpgrade: _onUpgrade,
-    );
+    return openDatabase(path, version: 16, onCreate: _onCreate, onUpgrade: _onUpgrade);
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -4880,6 +6730,7 @@ class DatabaseHelper {
     await _createManualProductTable(db);
     await _createProductUsageTable(db);
     await _createPendingDeletionsTable(db);
+    await _createMedicationTables(db);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -4918,8 +6769,42 @@ class DatabaseHelper {
       try { await db.execute('ALTER TABLE product_usage ADD COLUMN carbs REAL'); } catch (_) {}
       try { await db.execute('ALTER TABLE product_usage ADD COLUMN sugars REAL'); } catch (_) {}
     }
-    if (oldVersion < 13) {
-      await _createPendingDeletionsTable(db);
+    if (oldVersion < 13) await _createPendingDeletionsTable(db);
+    if (oldVersion < 14) await _createMedicationTables(db);
+    if (oldVersion < 15) {
+      try { await db.execute('ALTER TABLE medication_products ADD COLUMN dosage TEXT'); } catch (_) {}
+    }
+    if (oldVersion < 16) {
+      try { await db.execute('ALTER TABLE sugar_records ADD COLUMN server_id INTEGER'); } catch (_) {}
+      try { await db.execute('ALTER TABLE manual_products ADD COLUMN server_id INTEGER'); } catch (_) {}
+      try { await db.execute('ALTER TABLE manual_products ADD COLUMN synced INTEGER DEFAULT 0'); } catch (_) {}
+      await _deduplicateSugar(db);
+    }
+  }
+
+  Future<void> _deduplicateSugar(Database db) async {
+    final rows = await db.query('sugar_records', orderBy: 'id ASC');
+    final groups = <String, List<Map<String, dynamic>>>{};
+    for (final r in rows) {
+      final key = '${r['date_time']}|${r['value']}|${r['context']}';
+      groups.putIfAbsent(key, () => []).add(r);
+    }
+    final toDelete = <int>[];
+    for (final group in groups.values) {
+      if (group.length <= 1) continue;
+      Map<String, dynamic>? best;
+      for (final r in group) {
+        if (r['server_id'] != null) { best = r; break; }
+      }
+      best ??= group.first;
+      for (final r in group) {
+        if (r['id'] != best['id']) toDelete.add(r['id'] as int);
+      }
+    }
+    if (toDelete.isNotEmpty) {
+      final placeholders = toDelete.map((_) => '?').join(',');
+      await db.rawDelete('DELETE FROM sugar_records WHERE id IN ($placeholders)', toDelete);
+      await AppLogger.log('Дедупликация сахара: удалено ${toDelete.length} записей', level: 'WARN');
     }
   }
 
@@ -4934,6 +6819,7 @@ class DatabaseHelper {
       'note TEXT, '
       'updated_at TEXT, '
       'synced INTEGER DEFAULT 0, '
+      'server_id INTEGER, '
       'created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
@@ -4979,7 +6865,7 @@ class DatabaseHelper {
 
   Future<void> _createManualProductTable(Database db) async {
     await db.execute(
-      'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, last_used_at TEXT, use_count INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
+      'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, last_used_at TEXT, use_count INTEGER DEFAULT 0, synced INTEGER DEFAULT 0, server_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
   Future<void> _createProductUsageTable(Database db) async {
@@ -5000,15 +6886,115 @@ class DatabaseHelper {
       'created_at TEXT NOT NULL)');
   }
 
-  // ---- Pending Deletions ----
+  Future<void> _createMedicationTables(Database db) async {
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS medication_entries ('
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+      'date_time TEXT NOT NULL, '
+      'created_at TEXT DEFAULT CURRENT_TIMESTAMP, '
+      'updated_at TEXT, '
+      'synced INTEGER DEFAULT 0, '
+      'server_id INTEGER)');
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS medication_products ('
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+      'medication_id INTEGER NOT NULL, '
+      'product_name TEXT NOT NULL, '
+      'mnn TEXT, '
+      'dosage_form TEXT, '
+      'amount REAL NOT NULL, '
+      'unit TEXT NOT NULL, '
+      'dosage TEXT, '
+      'created_at TEXT DEFAULT CURRENT_TIMESTAMP, '
+      'updated_at TEXT, '
+      'synced INTEGER DEFAULT 0, '
+      'server_id INTEGER, '
+      'FOREIGN KEY (medication_id) REFERENCES medication_entries(id) ON DELETE CASCADE)');
+  }
+
+  // ===================== MEDICATION =====================
+  Future<int> insertMedicationEntry(MedicationEntry entry) async {
+    final db = await database;
+    final nowIso = DateTime.now().toIso8601String();
+    final id = await db.insert('medication_entries', {
+      'date_time': entry.dateTime.toIso8601String(),
+      'created_at': nowIso, 'updated_at': nowIso, 'synced': 0,
+    });
+    for (final item in entry.items) {
+      await db.insert('medication_products', {
+        'medication_id': id, 'product_name': item.productName,
+        'mnn': item.mnn, 'dosage_form': item.dosageForm,
+        'amount': item.amount, 'unit': item.unit, 'dosage': item.dosage,
+        'created_at': nowIso, 'updated_at': nowIso, 'synced': 0,
+      });
+    }
+    notifyChanges();
+    return id;
+  }
+
+  Future<List<MedicationEntry>> getAllMedicationEntries() async {
+    final db = await database;
+    final entries = await db.query('medication_entries', orderBy: 'date_time DESC');
+    final result = <MedicationEntry>[];
+    for (final entry in entries) {
+      final products = await db.query('medication_products',
+          where: 'medication_id = ?', whereArgs: [entry['id']]);
+      result.add(MedicationEntry(
+        id: entry['id'] as int?,
+        dateTime: DateTime.parse(entry['date_time'] as String),
+        items: products.map((p) => MedicationProductItem.fromMap(p)).toList(),
+        createdAt: DateTime.parse(entry['created_at'] as String? ?? DateTime.now().toIso8601String()),
+      ));
+    }
+    return result;
+  }
+
+  Future<void> deleteMedicationEntry(int id) async {
+    final db = await database;
+    final entry = await db.query('medication_entries', where: 'id = ?', whereArgs: [id]);
+    if (entry.isNotEmpty) {
+      final serverId = entry.first['server_id'] as int?;
+      if (serverId != null) await markForDeletion('medication_entries', serverId);
+    }
+    await db.delete('medication_products', where: 'medication_id = ?', whereArgs: [id]);
+    await db.delete('medication_entries', where: 'id = ?', whereArgs: [id]);
+    notifyChanges();
+  }
+
+  Future<void> updateMedicationEntry(MedicationEntry entry) async {
+    final db = await database;
+    final nowIso = DateTime.now().toIso8601String();
+    await db.update('medication_entries',
+        {'date_time': entry.dateTime.toIso8601String(), 'updated_at': nowIso},
+        where: 'id = ?', whereArgs: [entry.id]);
+    await db.delete('medication_products', where: 'medication_id = ?', whereArgs: [entry.id]);
+    for (final item in entry.items) {
+      await db.insert('medication_products', {
+        'medication_id': entry.id, 'product_name': item.productName,
+        'mnn': item.mnn, 'dosage_form': item.dosageForm,
+        'amount': item.amount, 'unit': item.unit, 'dosage': item.dosage,
+        'updated_at': nowIso, 'synced': 0,
+      });
+    }
+    notifyChanges();
+  }
+
+  Future<String?> getLastMedicationDosage(String productName) async {
+    final db = await database;
+    final rows = await db.query('medication_products',
+        where: 'product_name = ? AND dosage IS NOT NULL AND dosage != ""',
+        whereArgs: [productName], orderBy: 'created_at DESC', limit: 1);
+    if (rows.isEmpty) return null;
+    return rows.first['dosage'] as String?;
+  }
+
+  // ===================== PENDING DELETIONS =====================
   Future<void> markForDeletion(String tableName, int serverId) async {
     final db = await database;
     await db.insert('pending_deletions', {
-      'table_name': tableName,
-      'server_id': serverId,
+      'table_name': tableName, 'server_id': serverId,
       'created_at': DateTime.now().toIso8601String(),
     });
-    await AppLogger.log('markForDeletion: $tableName server_id=$serverId', level: 'WARN');
   }
 
   Future<List<Map<String, dynamic>>> getPendingDeletions() async {
@@ -5021,7 +7007,6 @@ class DatabaseHelper {
     final db = await database;
     final placeholders = ids.map((_) => '?').join(',');
     await db.rawDelete('DELETE FROM pending_deletions WHERE id IN ($placeholders)', ids);
-    await AppLogger.log('clearPendingDeletions: ${ids.length} удалений отправлено', level: 'SUCCESS');
   }
 
   Future<int> getPendingDeletionsCount() async {
@@ -5030,14 +7015,13 @@ class DatabaseHelper {
     return (r.first['c'] as int?) ?? 0;
   }
 
-  // ---- Product Usage (с кэшированием КБЖУ) ----
+  // ===================== PRODUCT USAGE =====================
   Future<void> recordProductUsage(String productName, {
     double? kcal, double? proteins, double? fats, double? carbs, double? sugars,
   }) async {
     final db = await database;
     final now = DateTime.now().toIso8601String();
-    final existing = await db.query('product_usage',
-        where: 'product_name = ?', whereArgs: [productName]);
+    final existing = await db.query('product_usage', where: 'product_name = ?', whereArgs: [productName]);
     if (existing.isEmpty) {
       await db.insert('product_usage', {
         'product_name': productName, 'use_count': 1, 'last_used_at': now,
@@ -5061,7 +7045,7 @@ class DatabaseHelper {
     return db.query('product_usage', orderBy: 'use_count DESC', limit: limit);
   }
 
-  // ---- Manual Products ----
+  // ===================== MANUAL PRODUCTS =====================
   Future<List<FoodProduct>> getAllManualProducts() async {
     final db = await database;
     final results = await db.query('manual_products', orderBy: 'name ASC');
@@ -5079,12 +7063,10 @@ class DatabaseHelper {
   Future<int> insertManualProduct(FoodProduct product) async {
     final db = await database;
     final id = await db.insert('manual_products', {
-      'name': product.name,
-      'kcal': (product.calories100g ?? 0),
-      'proteins': (product.proteins100g ?? 0),
-      'fats': (product.fats100g ?? 0),
-      'carbs': (product.carbs100g ?? 0),
-      'sugars': (product.sugar100g ?? 0),
+      'name': product.name, 'kcal': product.calories100g ?? 0,
+      'proteins': product.proteins100g ?? 0, 'fats': product.fats100g ?? 0,
+      'carbs': product.carbs100g ?? 0, 'sugars': product.sugar100g ?? 0,
+      'synced': 0,
     });
     notifyChanges();
     return id;
@@ -5093,12 +7075,10 @@ class DatabaseHelper {
   Future<int> updateManualProduct(FoodProduct product, int id) async {
     final db = await database;
     final res = await db.update('manual_products', {
-      'name': product.name,
-      'kcal': (product.calories100g ?? 0),
-      'proteins': (product.proteins100g ?? 0),
-      'fats': (product.fats100g ?? 0),
-      'carbs': (product.carbs100g ?? 0),
-      'sugars': (product.sugar100g ?? 0),
+      'name': product.name, 'kcal': product.calories100g ?? 0,
+      'proteins': product.proteins100g ?? 0, 'fats': product.fats100g ?? 0,
+      'carbs': product.carbs100g ?? 0, 'sugars': product.sugar100g ?? 0,
+      'synced': 0,
     }, where: 'id = ?', whereArgs: [id]);
     notifyChanges();
     return res;
@@ -5113,8 +7093,7 @@ class DatabaseHelper {
 
   Future<List<FoodProduct>> searchManualProducts(String query) async {
     final db = await database;
-    final results = await db.query('manual_products',
-        where: 'name LIKE ?', whereArgs: ['%$query%'], limit: 20);
+    final results = await db.query('manual_products', where: 'name LIKE ?', whereArgs: ['%$query%'], limit: 20);
     return results.map((m) => FoodProduct(
       id: m['id'] as int?, name: m['name'] as String,
       calories100g: (m['kcal'] as num?)?.toDouble(),
@@ -5126,31 +7105,20 @@ class DatabaseHelper {
     )).toList();
   }
 
-  // ---- Meal methods ----
+  // ===================== MEAL =====================
   Future<int> insertMealEntry(MealEntry entry) async {
     final db = await database;
     final nowIso = DateTime.now().toIso8601String();
     final id = await db.insert('meal_entries', {
-      'date': entry.dateTime.toIso8601String(),
-      'meal_type': entry.mealType,
-      'created_at': nowIso,
-      'updated_at': nowIso,
-      'synced': 0,
-      'server_id': null,
+      'date': entry.dateTime.toIso8601String(), 'meal_type': entry.mealType,
+      'created_at': nowIso, 'updated_at': nowIso, 'synced': 0, 'server_id': null,
     });
     for (final product in entry.items) {
       await db.insert('meal_products', {
-        'meal_id': id,
-        'product_name': product.productName,
-        'weight_g': product.weightG,
-        'kcal': product.calories100g,
-        'proteins': product.proteins100g,
-        'fats': product.fats100g,
-        'carbs': product.carbs100g,
-        'sugars': product.sugar100g,
-        'updated_at': nowIso,
-        'synced': 0,
-        'server_id': null,
+        'meal_id': id, 'product_name': product.productName, 'weight_g': product.weightG,
+        'kcal': product.calories100g, 'proteins': product.proteins100g,
+        'fats': product.fats100g, 'carbs': product.carbs100g, 'sugars': product.sugar100g,
+        'updated_at': nowIso, 'synced': 0, 'server_id': null,
       });
     }
     notifyChanges();
@@ -5159,15 +7127,12 @@ class DatabaseHelper {
 
   Future<List<MealEntry>> getMealsByDate(String date) async {
     final db = await database;
-    final meals = await db.query('meal_entries',
-        where: 'date LIKE ?', whereArgs: ['$date%']);
+    final meals = await db.query('meal_entries', where: 'date LIKE ?', whereArgs: ['$date%']);
     final result = <MealEntry>[];
     for (final meal in meals) {
-      final products = await db.query('meal_products',
-          where: 'meal_id = ?', whereArgs: [meal['id']]);
+      final products = await db.query('meal_products', where: 'meal_id = ?', whereArgs: [meal['id']]);
       result.add(MealEntry(
-        id: meal['id'] as int?,
-        dateTime: DateTime.parse(meal['date'] as String),
+        id: meal['id'] as int?, dateTime: DateTime.parse(meal['date'] as String),
         mealType: meal['meal_type'] as String,
         items: products.map((p) => MealProductItem(
           productName: p['product_name'] as String,
@@ -5184,8 +7149,7 @@ class DatabaseHelper {
   }
 
   Future<List<MealEntry>> getMealEntriesForDate(DateTime date) async {
-    final formatted =
-        '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+    final formatted = '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
     return getMealsByDate(formatted);
   }
 
@@ -5194,11 +7158,9 @@ class DatabaseHelper {
     final meals = await db.query('meal_entries', orderBy: 'date DESC');
     final result = <MealEntry>[];
     for (final meal in meals) {
-      final products = await db.query('meal_products',
-          where: 'meal_id = ?', whereArgs: [meal['id']]);
+      final products = await db.query('meal_products', where: 'meal_id = ?', whereArgs: [meal['id']]);
       result.add(MealEntry(
-        id: meal['id'] as int?,
-        dateTime: DateTime.parse(meal['date'] as String),
+        id: meal['id'] as int?, dateTime: DateTime.parse(meal['date'] as String),
         mealType: meal['meal_type'] as String,
         items: products.map((p) => MealProductItem(
           productName: p['product_name'] as String,
@@ -5226,27 +7188,19 @@ class DatabaseHelper {
     notifyChanges();
   }
 
-  // ---- Sugar records ----
+  // ===================== SUGAR =====================
   Future<int> insertSugarRecord(SugarRecord record) async {
-    try {
-      await AppLogger.log('insertSugarRecord: начинаю вставку');
-      final db = await database;
-      final id = await db.insert('sugar_records', record.toMap());
-      await AppLogger.log('insertSugarRecord: вставлено id=$id', level: 'SUCCESS');
-      notifyChanges();
-      return id;
-    } catch (e) {
-      await AppLogger.log('insertSugarRecord ошибка: $e', level: 'ERROR');
-      rethrow;
-    }
+    final db = await database;
+    final id = await db.insert('sugar_records', record.toMap());
+    notifyChanges();
+    return id;
   }
 
   Future<List<SugarRecord>> getSugarRecords({String? date}) async {
     final db = await database;
     List<Map<String, dynamic>> maps;
     if (date != null) {
-      maps = await db.query('sugar_records',
-          where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
+      maps = await db.query('sugar_records', where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
     } else {
       maps = await db.query('sugar_records', orderBy: 'date_time DESC');
     }
@@ -5255,8 +7209,7 @@ class DatabaseHelper {
 
   Future<int> updateSugarRecord(SugarRecord record) async {
     final db = await database;
-    final res = await db.update('sugar_records', record.toMap(),
-        where: 'id = ?', whereArgs: [record.id]);
+    final res = await db.update('sugar_records', record.toMap(), where: 'id = ?', whereArgs: [record.id]);
     notifyChanges();
     return res;
   }
@@ -5273,11 +7226,39 @@ class DatabaseHelper {
     return res;
   }
 
-  // ---- Meal Entries Sync ----
+  // ===================== SYNC: UNSYNCED GETTERS =====================
+  Future<List<SugarRecord>> getAllUnsyncedSugarRecords() async {
+    final db = await database;
+    final maps = await db.query('sugar_records', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    return maps.map((m) => SugarRecord.fromMap(m)).toList();
+  }
+
+  Future<void> markSugarRecordSynced(int id, {int? serverId}) async {
+    final db = await database;
+    final values = <String, dynamic>{'synced': 1};
+    if (serverId != null) values['server_id'] = serverId;
+    await db.update('sugar_records', values, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<List<FoodEntry>> getAllUnsyncedFoodEntries() async {
+    final db = await database;
+    final maps = await db.query('food_entries', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    return maps.map((m) => FoodEntry.fromMap(m)).toList();
+  }
+
+  Future<void> markFoodEntrySynced(int id) async {
+    final db = await database;
+    await db.update('food_entries', {'synced': 1}, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<void> setFoodEntryServerId(int id, int serverId) async {
+    final db = await database;
+    await db.update('food_entries', {'server_id': serverId}, where: 'id = ?', whereArgs: [id]);
+  }
+
   Future<List<Map<String, dynamic>>> getAllUnsyncedMealEntries() async {
     final db = await database;
-    return await db.query('meal_entries',
-        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    return db.query('meal_entries', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
   }
 
   Future<void> markMealEntrySynced(int id, {int? serverId}) async {
@@ -5287,15 +7268,9 @@ class DatabaseHelper {
     await db.update('meal_entries', values, where: 'id = ?', whereArgs: [id]);
   }
 
-  Future<List<Map<String, dynamic>>> getAllMealProducts() async {
-    final db = await database;
-    return await db.query('meal_products', orderBy: 'id ASC');
-  }
-
   Future<List<Map<String, dynamic>>> getAllUnsyncedMealProducts() async {
     final db = await database;
-    return await db.query('meal_products',
-        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+    return db.query('meal_products', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
   }
 
   Future<void> markMealProductSynced(int id, {int? serverId}) async {
@@ -5305,14 +7280,79 @@ class DatabaseHelper {
     await db.update('meal_products', values, where: 'id = ?', whereArgs: [id]);
   }
 
+  Future<List<Map<String, dynamic>>> getAllUnsyncedManualProducts() async {
+    final db = await database;
+    return db.query('manual_products', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+  }
+
+  Future<void> markManualProductSynced(int id, {int? serverId}) async {
+    final db = await database;
+    final values = <String, dynamic>{'synced': 1};
+    if (serverId != null) values['server_id'] = serverId;
+    await db.update('manual_products', values, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<List<Map<String, dynamic>>> getAllUnsyncedMedicationEntries() async {
+    final db = await database;
+    return db.query('medication_entries', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+  }
+
+  Future<void> markMedicationEntrySynced(int id, {int? serverId}) async {
+    final db = await database;
+    final values = <String, dynamic>{'synced': 1};
+    if (serverId != null) values['server_id'] = serverId;
+    await db.update('medication_entries', values, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<List<Map<String, dynamic>>> getAllUnsyncedMedicationProducts() async {
+    final db = await database;
+    return db.query('medication_products', where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
+  }
+
+  Future<void> markMedicationProductSynced(int id, {int? serverId}) async {
+    final db = await database;
+    final values = <String, dynamic>{'synced': 1};
+    if (serverId != null) values['server_id'] = serverId;
+    await db.update('medication_products', values, where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ===================== SYNC: UPSERT FROM SERVER =====================
+  Future<void> upsertSugarRecordFromServer(Map<String, dynamic> data) async {
+    final db = await database;
+    final serverId = data['id'] as int?;
+    if (serverId != null) {
+      final existing = await db.query('sugar_records', where: 'server_id = ?', whereArgs: [serverId]);
+      if (existing.isNotEmpty) {
+        await db.update('sugar_records', {
+          'date_time': data['date_time'], 'value': data['value'], 'unit': data['unit'],
+          'context': data['context'], 'note': data['note'],
+          'updated_at': data['updated_at'], 'synced': 1,
+        }, where: 'id = ?', whereArgs: [existing.first['id']]);
+        return;
+      }
+      final byContent = await db.query('sugar_records',
+          where: 'date_time = ? AND value = ? AND context = ?',
+          whereArgs: [data['date_time'], data['value'], data['context']]);
+      if (byContent.isNotEmpty) {
+        await db.update('sugar_records', {'server_id': serverId, 'synced': 1},
+            where: 'id = ?', whereArgs: [byContent.first['id']]);
+        return;
+      }
+    }
+    await db.insert('sugar_records', {
+      'date_time': data['date_time'], 'value': data['value'], 'unit': data['unit'],
+      'context': data['context'], 'note': data['note'],
+      'updated_at': data['updated_at'], 'synced': 1, 'server_id': serverId,
+    });
+  }
+
   Future<void> upsertMealEntryFromServer(Map<String, dynamic> data, {String? myDeviceId}) async {
     final db = await database;
     final serverId = data['id'] as int?;
     final localId = data['local_id'] as int?;
     final deviceId = data['device_id'] as String?;
     if (serverId != null) {
-      final byServer = await db.query('meal_entries',
-          where: 'server_id = ?', whereArgs: [serverId]);
+      final byServer = await db.query('meal_entries', where: 'server_id = ?', whereArgs: [serverId]);
       if (byServer.isNotEmpty) {
         await db.update('meal_entries', {
           'date': data['date'], 'meal_type': data['meal_type'],
@@ -5322,11 +7362,9 @@ class DatabaseHelper {
       }
     }
     if (localId != null && myDeviceId != null && deviceId == myDeviceId && serverId != null) {
-      final byLocal = await db.query('meal_entries',
-          where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
+      final byLocal = await db.query('meal_entries', where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
       if (byLocal.isNotEmpty) {
-        await db.update('meal_entries',
-            {'server_id': serverId, 'updated_at': data['updated_at'], 'synced': 1},
+        await db.update('meal_entries', {'server_id': serverId, 'updated_at': data['updated_at'], 'synced': 1},
             where: 'id = ?', whereArgs: [localId]);
         return;
       }
@@ -5346,146 +7384,144 @@ class DatabaseHelper {
     final mealServerId = data['meal_id'] as int?;
     int? localMealId;
     if (mealServerId != null) {
-      final meal = await db.query('meal_entries',
-          where: 'server_id = ?', whereArgs: [mealServerId]);
+      final meal = await db.query('meal_entries', where: 'server_id = ?', whereArgs: [mealServerId]);
       if (meal.isNotEmpty) localMealId = meal.first['id'] as int;
     }
     if (localMealId == null) return;
     final row = {
-      'meal_id': localMealId, 'product_name': data['product_name'],
-      'weight_g': data['weight_g'], 'kcal': data['kcal'], 'proteins': data['proteins'],
-      'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'],
-      'updated_at': data['updated_at'], 'synced': 1,
+      'meal_id': localMealId, 'product_name': data['product_name'], 'weight_g': data['weight_g'],
+      'kcal': data['kcal'], 'proteins': data['proteins'], 'fats': data['fats'],
+      'carbs': data['carbs'], 'sugars': data['sugars'], 'updated_at': data['updated_at'], 'synced': 1,
     };
     if (serverId != null) {
-      final byServer = await db.query('meal_products',
-          where: 'server_id = ?', whereArgs: [serverId]);
+      final byServer = await db.query('meal_products', where: 'server_id = ?', whereArgs: [serverId]);
       if (byServer.isNotEmpty) {
-        await db.update('meal_products', {...row, 'server_id': serverId},
-            where: 'id = ?', whereArgs: [byServer.first['id']]);
+        await db.update('meal_products', {...row, 'server_id': serverId}, where: 'id = ?', whereArgs: [byServer.first['id']]);
         return;
       }
     }
     if (localId != null && myDeviceId != null && deviceId == myDeviceId && serverId != null) {
-      final byLocal = await db.query('meal_products',
-          where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
+      final byLocal = await db.query('meal_products', where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
       if (byLocal.isNotEmpty) {
-        await db.update('meal_products', {...row, 'server_id': serverId},
-            where: 'id = ?', whereArgs: [localId]);
+        await db.update('meal_products', {...row, 'server_id': serverId}, where: 'id = ?', whereArgs: [localId]);
         return;
       }
     }
     await db.insert('meal_products', {...row, 'server_id': serverId});
   }
 
-  // ---- Import methods ----
-  Future<bool> recordExists(String table, int id) async {
+  Future<void> upsertManualProductFromServer(Map<String, dynamic> data) async {
     final db = await database;
-    final result = await db.query(table, where: 'id = ?', whereArgs: [id]);
-    return result.isNotEmpty;
+    final serverId = data['id'] as int?;
+    if (serverId != null) {
+      final existing = await db.query('manual_products', where: 'server_id = ?', whereArgs: [serverId]);
+      if (existing.isNotEmpty) {
+        await db.update('manual_products', {
+          'name': data['name'], 'kcal': data['kcal'], 'proteins': data['proteins'],
+          'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'], 'synced': 1,
+        }, where: 'id = ?', whereArgs: [existing.first['id']]);
+        return;
+      }
+    }
+    final name = data['name'] as String?;
+    if (name != null) {
+      final byName = await db.query('manual_products', where: 'name = ?', whereArgs: [name]);
+      if (byName.isNotEmpty) {
+        await db.update('manual_products', {
+          'kcal': data['kcal'], 'proteins': data['proteins'], 'fats': data['fats'],
+          'carbs': data['carbs'], 'sugars': data['sugars'], 'server_id': serverId, 'synced': 1,
+        }, where: 'id = ?', whereArgs: [byName.first['id']]);
+        return;
+      }
+    }
+    await db.insert('manual_products', {
+      'name': name, 'kcal': data['kcal'], 'proteins': data['proteins'],
+      'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'],
+      'server_id': serverId, 'synced': 1,
+    });
   }
 
-  Future<int> insertSugarRecordFromMap(Map<String, dynamic> data) async {
+  Future<void> upsertMedicationEntryFromServer(Map<String, dynamic> data, {String? myDeviceId}) async {
     final db = await database;
-    final id = await db.insert('sugar_records', data);
-    notifyChanges();
-    return id;
+    final serverId = data['id'] as int?;
+    final localId = data['local_id'] as int?;
+    final deviceId = data['device_id'] as String?;
+    if (serverId != null) {
+      final byServer = await db.query('medication_entries', where: 'server_id = ?', whereArgs: [serverId]);
+      if (byServer.isNotEmpty) {
+        await db.update('medication_entries', {
+          'date_time': data['date_time'], 'updated_at': data['updated_at'], 'synced': 1,
+        }, where: 'id = ?', whereArgs: [byServer.first['id']]);
+        return;
+      }
+    }
+    if (localId != null && myDeviceId != null && deviceId == myDeviceId && serverId != null) {
+      final byLocal = await db.query('medication_entries', where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
+      if (byLocal.isNotEmpty) {
+        await db.update('medication_entries', {'server_id': serverId, 'synced': 1}, where: 'id = ?', whereArgs: [localId]);
+        return;
+      }
+    }
+    await db.insert('medication_entries', {
+      'date_time': data['date_time'], 'created_at': data['created_at'],
+      'updated_at': data['updated_at'], 'synced': 1, 'server_id': serverId,
+    });
   }
 
-  Future<int> insertMealEntryFromMap(Map<String, dynamic> data) async {
+  Future<void> upsertMedicationProductFromServer(Map<String, dynamic> data, {String? myDeviceId}) async {
     final db = await database;
-    final id = await db.insert('meal_entries', data);
-    notifyChanges();
-    return id;
+    final serverId = data['id'] as int?;
+    final localId = data['local_id'] as int?;
+    final deviceId = data['device_id'] as String?;
+    final medServerId = data['medication_id'] as int?;
+    int? localMedId;
+    if (medServerId != null) {
+      final med = await db.query('medication_entries', where: 'server_id = ?', whereArgs: [medServerId]);
+      if (med.isNotEmpty) localMedId = med.first['id'] as int;
+    }
+    if (localMedId == null) return;
+    final row = {
+      'medication_id': localMedId, 'product_name': data['product_name'],
+      'mnn': data['mnn'], 'dosage_form': data['dosage_form'],
+      'amount': data['amount'], 'unit': data['unit'], 'dosage': data['dosage'],
+      'updated_at': data['updated_at'], 'synced': 1,
+    };
+    if (serverId != null) {
+      final byServer = await db.query('medication_products', where: 'server_id = ?', whereArgs: [serverId]);
+      if (byServer.isNotEmpty) {
+        await db.update('medication_products', {...row, 'server_id': serverId}, where: 'id = ?', whereArgs: [byServer.first['id']]);
+        return;
+      }
+    }
+    if (localId != null && myDeviceId != null && deviceId == myDeviceId && serverId != null) {
+      final byLocal = await db.query('medication_products', where: 'id = ? AND server_id IS NULL', whereArgs: [localId]);
+      if (byLocal.isNotEmpty) {
+        await db.update('medication_products', {...row, 'server_id': serverId}, where: 'id = ?', whereArgs: [localId]);
+        return;
+      }
+    }
+    await db.insert('medication_products', {...row, 'server_id': serverId});
   }
 
-  Future<int> insertMealProductFromMap(Map<String, dynamic> data) async {
-    final db = await database;
-    final id = await db.insert('meal_products', data);
-    notifyChanges();
-    return id;
-  }
-
-  Future<int> insertManualProductFromMap(Map<String, dynamic> data) async {
-    final db = await database;
-    final id = await db.insert('manual_products', data);
-    notifyChanges();
-    return id;
-  }
-
-  Future<void> resetAllSynced() async {
-    final db = await database;
-    await db.update('sugar_records', {'synced': 0});
-    await db.update('meal_entries', {'synced': 0});
-    await db.update('meal_products', {'synced': 0});
-    await db.update('food_entries', {'synced': 0});
-    await AppLogger.log('Synced сброшен для всех записей', level: 'SUCCESS');
-  }
-
-  Future<void> removeDuplicates() async {
-    final db = await database;
-    await db.rawDelete('DELETE FROM sugar_records WHERE id NOT IN (SELECT MIN(id) FROM sugar_records GROUP BY date_time, value, context)');
-    await db.rawDelete('DELETE FROM meal_entries WHERE id NOT IN (SELECT MIN(id) FROM meal_entries GROUP BY date, meal_type)');
-    await db.rawDelete('DELETE FROM meal_products WHERE id NOT IN (SELECT MIN(id) FROM meal_products GROUP BY meal_id, product_name, weight_g)');
-    await db.rawDelete('DELETE FROM manual_products WHERE id NOT IN (SELECT MIN(id) FROM manual_products GROUP BY name)');
-    await AppLogger.log('Дубликаты удалены из БД', level: 'SUCCESS');
-    notifyChanges();
-  }
-
-  Future<SugarRecord?> getLastSugarRecord() async {
-    final db = await database;
-    final maps = await db.query('sugar_records', orderBy: 'date_time DESC', limit: 1);
-    if (maps.isEmpty) return null;
-    return SugarRecord.fromMap(maps.first);
-  }
-
-  // ---- Sync methods ----
-  Future<List<SugarRecord>> getAllUnsyncedSugarRecords() async {
-    final db = await database;
-    final maps = await db.query('sugar_records',
-        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
-    return maps.map((m) => SugarRecord.fromMap(m)).toList();
-  }
-
-  Future<void> markSugarRecordSynced(int id) async {
-    final db = await database;
-    await db.update('sugar_records', {'synced': 1}, where: 'id = ?', whereArgs: [id]);
-  }
-
-  Future<List<FoodEntry>> getAllUnsyncedFoodEntries() async {
-    final db = await database;
-    final maps = await db.query('food_entries',
-        where: 'synced = 0 OR synced IS NULL', orderBy: 'id ASC');
-    return maps.map((m) => FoodEntry.fromMap(m)).toList();
-  }
-
-  Future<void> markFoodEntrySynced(int id) async {
-    final db = await database;
-    await db.update('food_entries', {'synced': 1}, where: 'id = ?', whereArgs: [id]);
-  }
-
-  Future<void> setFoodEntryServerId(int id, int serverId) async {
-    final db = await database;
-    await db.update('food_entries', {'server_id': serverId}, where: 'id = ?', whereArgs: [id]);
-  }
-
-  Future<void> upsertSugarRecordFromServer(Map<String, dynamic> data) async {
+  Future<void> upsertFoodEntryFromServer(Map<String, dynamic> data) async {
     final db = await database;
     final filtered = Map<String, dynamic>.from(data);
     filtered.remove('device_id');
     filtered.remove('local_id');
-    final id = filtered['id'];
-    if (id != null) {
-      final existing = await db.query('sugar_records', where: 'id = ?', whereArgs: [id]);
+    filtered['synced'] = 1;
+    final serverId = filtered['id'] as int?;
+    if (serverId != null) {
+      final existing = await db.query('food_entries', where: 'server_id = ?', whereArgs: [serverId]);
       if (existing.isNotEmpty) {
-        await db.update('sugar_records', filtered, where: 'id = ?', whereArgs: [id]);
+        await db.update('food_entries', {...filtered, 'server_id': serverId}, where: 'id = ?', whereArgs: [existing.first['id']]);
         return;
       }
+      filtered['server_id'] = serverId;
     }
-    await db.insert('sugar_records', filtered);
+    await db.insert('food_entries', filtered);
   }
 
-  // ---- Food entries (legacy) ----
+  // ===================== FOOD ENTRIES (legacy) =====================
   Future<int> insertFoodEntry(FoodEntry entry) async {
     final db = await database;
     final id = await db.insert('food_entries', entry.toMap());
@@ -5497,8 +7533,7 @@ class DatabaseHelper {
     final db = await database;
     List<Map<String, dynamic>> maps;
     if (date != null) {
-      maps = await db.query('food_entries',
-          where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
+      maps = await db.query('food_entries', where: 'date_time LIKE ?', whereArgs: ['$date%'], orderBy: 'date_time DESC');
     } else {
       maps = await db.query('food_entries', orderBy: 'date_time DESC');
     }
@@ -5517,24 +7552,39 @@ class DatabaseHelper {
     return res;
   }
 
-  Future<void> upsertFoodEntryFromServer(Map<String, dynamic> data) async {
+  // ===================== IMPORT / DEDUP / RESET =====================
+  Future<bool> recordExists(String table, int id) async {
     final db = await database;
-    final filtered = Map<String, dynamic>.from(data);
-    filtered.remove('device_id');
-    filtered.remove('local_id');
-    filtered['synced'] = 1;
-    final serverId = filtered['id'] as int?;
-    if (serverId != null) {
-      final existing = await db.query('food_entries',
-          where: 'server_id = ?', whereArgs: [serverId]);
-      if (existing.isNotEmpty) {
-        await db.update('food_entries', {...filtered, 'server_id': serverId},
-            where: 'id = ?', whereArgs: [existing.first['id']]);
-        return;
-      }
-      filtered['server_id'] = serverId;
-    }
-    await db.insert('food_entries', filtered);
+    final result = await db.query(table, where: 'id = ?', whereArgs: [id]);
+    return result.isNotEmpty;
+  }
+
+  Future<void> resetAllSynced() async {
+    final db = await database;
+    await db.update('sugar_records', {'synced': 0});
+    await db.update('meal_entries', {'synced': 0});
+    await db.update('meal_products', {'synced': 0});
+    await db.update('food_entries', {'synced': 0});
+    await db.update('medication_entries', {'synced': 0});
+    await db.update('medication_products', {'synced': 0});
+    await db.update('manual_products', {'synced': 0});
+  }
+
+  Future<void> removeSugarDuplicates() async {
+    final db = await database;
+    await _deduplicateSugar(db);
+    notifyChanges();
+  }
+
+  Future<void> removeDuplicates() async {
+    final db = await database;
+    await _deduplicateSugar(db);
+    await db.rawDelete('DELETE FROM meal_entries WHERE id NOT IN (SELECT MIN(id) FROM meal_entries GROUP BY date, meal_type)');
+    await db.rawDelete('DELETE FROM meal_products WHERE id NOT IN (SELECT MIN(id) FROM meal_products GROUP BY meal_id, product_name, weight_g)');
+    await db.rawDelete('DELETE FROM manual_products WHERE id NOT IN (SELECT MIN(id) FROM manual_products GROUP BY name)');
+    await db.rawDelete('DELETE FROM medication_entries WHERE id NOT IN (SELECT MIN(id) FROM medication_entries GROUP BY date_time)');
+    await db.rawDelete('DELETE FROM medication_products WHERE id NOT IN (SELECT MIN(id) FROM medication_products GROUP BY medication_id, product_name, amount, unit, dosage)');
+    notifyChanges();
   }
 
   Future<void> close() async {
@@ -5712,6 +7762,104 @@ class SugarGraph extends StatelessWidget {
 
 
 ========================================================
+ФАЙЛ: /home/fagot/sugar-food-app/lib/widgets/medication_search_delegate.dart
+========================================================
+import 'dart:async';
+import 'package:flutter/material.dart';
+import '../services/local_food_service.dart';
+
+class MedicationSearchDelegate extends SearchDelegate<Map<String, dynamic>?> {
+  final LocalFoodService _localService = LocalFoodService();
+  Timer? _debounce;
+
+  @override
+  String get searchFieldLabel => 'Поиск лекарств...';
+
+  @override
+  ThemeData appBarTheme(BuildContext context) => Theme.of(context);
+
+  @override
+  List<Widget>? buildActions(BuildContext context) {
+    return [
+      if (query.isNotEmpty)
+        IconButton(icon: const Icon(Icons.clear), onPressed: () => query = ''),
+    ];
+  }
+
+  @override
+  Widget? buildLeading(BuildContext context) {
+    return IconButton(
+      icon: const Icon(Icons.arrow_back),
+      onPressed: () => close(context, null),
+    );
+  }
+
+  @override
+  Widget buildResults(BuildContext context) {
+    return _buildSearchResults(context);
+  }
+
+  @override
+  Widget buildSuggestions(BuildContext context) {
+    return _buildSearchResults(context);
+  }
+
+  Widget _buildSearchResults(BuildContext context) {
+    if (query.length < 2) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text('Введите минимум 2 символа'),
+        ),
+      );
+    }
+
+    _debounce?.cancel();
+    return FutureBuilder<List<Map<String, dynamic>>>(
+      future: _localService.searchGrlsDrugs(query),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) {
+          return Center(child: Text('Ошибка: ${snapshot.error}'));
+        }
+        final drugs = snapshot.data ?? [];
+        if (drugs.isEmpty) {
+          return const Center(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('Ничего не найдено'),
+            ),
+          );
+        }
+        return ListView.builder(
+          itemCount: drugs.length,
+          itemBuilder: (context, index) {
+            final drug = drugs[index];
+            return ListTile(
+              title: Text(drug['trade_name'] as String? ?? ''),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (drug['mnn'] != null && (drug['mnn'] as String).isNotEmpty)
+                    Text('МНН: ${drug['mnn']}', style: const TextStyle(fontSize: 12)),
+                  if (drug['dosage_form'] != null && (drug['dosage_form'] as String).isNotEmpty)
+                    Text('Форма: ${drug['dosage_form']}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                ],
+              ),
+              onTap: () => close(context, drug),
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+
+
+========================================================
 ФАЙЛ: /home/fagot/sugar-food-app/lib/widgets/food_search_delegate.dart
 ========================================================
 import 'dart:async';
@@ -5815,13 +7963,30 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
+    
+    // Поиск в локальной базе продуктов
     try {
       final available = await _localService.isDbAvailable();
-      if (available) allProducts.addAll(await _localService.searchProducts(query));
-    } catch (_) {}
+      print('[Search] База продуктов доступна: $available');
+      if (available) {
+        final localResults = await _localService.searchProducts(query);
+        print('[Search] Найдено в локальной БД: ${localResults.length}');
+        allProducts.addAll(localResults);
+      }
+    } catch (e, stack) {
+      print('❌ [Search] ОШИБКА поиска в локальной БД: $e');
+      print('❌ [Search] StackTrace: $stack');
+    }
+    
+    // Поиск среди ручных продуктов
     try {
-      allProducts.addAll(await _db.searchManualProducts(query));
-    } catch (_) {}
+      final manualResults = await _db.searchManualProducts(query);
+      print('[Search] Найдено ручных продуктов: ${manualResults.length}');
+      allProducts.addAll(manualResults);
+    } catch (e) {
+      print('[Search] searchManualProducts error: $e');
+    }
+    
     return SearchResult(products: allProducts);
   }
 
@@ -5842,7 +8007,8 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
               return Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
-                  child: Text('Ошибка загрузки списков:\n${snapshot.error}',
+                  child: Text(
+                      'Ошибка загрузки списков:\n${snapshot.error}',
                       textAlign: TextAlign.center),
                 ),
               );
@@ -6045,6 +8211,77 @@ class ThemeManager extends ChangeNotifier {
       }
     } catch (_) {}
     notifyListeners();
+  }
+}
+
+
+
+========================================================
+ФАЙЛ: /home/fagot/sugar-food-app/lib/models/medication_entry.dart
+========================================================
+class MedicationProductItem {
+  final String productName;
+  final String? mnn;
+  final String? dosageForm;
+  final double amount;
+  final String unit;
+  final String? dosage;
+
+  MedicationProductItem({
+    required this.productName,
+    this.mnn,
+    this.dosageForm,
+    required this.amount,
+    required this.unit,
+    this.dosage,
+  });
+
+  Map<String, dynamic> toMap() => {
+    'product_name': productName,
+    'mnn': mnn,
+    'dosage_form': dosageForm,
+    'amount': amount,
+    'unit': unit,
+    'dosage': dosage,
+  };
+
+  factory MedicationProductItem.fromMap(Map<String, dynamic> m) =>
+      MedicationProductItem(
+        productName: m['product_name'] as String,
+        mnn: m['mnn'] as String?,
+        dosageForm: m['dosage_form'] as String?,
+        amount: (m['amount'] as num).toDouble(),
+        unit: m['unit'] as String,
+        dosage: m['dosage'] as String?,
+      );
+}
+
+class MedicationEntry {
+  final int? id;
+  final DateTime dateTime;
+  final List<MedicationProductItem> items;
+  final DateTime createdAt;
+
+  MedicationEntry({
+    this.id,
+    required this.dateTime,
+    required this.items,
+    DateTime? createdAt,
+  }) : createdAt = createdAt ?? DateTime.now();
+
+  Map<String, dynamic> toMap() => {
+    'id': id,
+    'date_time': dateTime.toIso8601String(),
+    'created_at': createdAt.toIso8601String(),
+  };
+
+  factory MedicationEntry.fromMap(Map<String, dynamic> map) {
+    return MedicationEntry(
+      id: map['id'] as int?,
+      dateTime: DateTime.parse(map['date_time'] as String),
+      items: [],
+      createdAt: DateTime.parse(map['created_at'] as String? ?? DateTime.now().toIso8601String()),
+    );
   }
 }
 

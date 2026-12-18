@@ -8,7 +8,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../database/database_helper.dart';
 import '../config.dart';
 import '../models/sync_state.dart';
-
 class SyncService {
   final String baseUrl;
   final String token;
@@ -19,13 +18,10 @@ class SyncService {
   final List<SyncLogEntry> _logs = [];
   bool _isSyncing = false;
   Function(SyncState)? onStateChanged;
-
   SyncService({required this.baseUrl, required this.token});
-
   String get deviceId => _deviceId ?? 'unknown';
   bool get isSyncing => _isSyncing;
   List<SyncLogEntry> get logs => List.unmodifiable(_logs);
-
   Future<void> startPeriodicSync() async {
     await _ensureDeviceId();
     await _loadLastSyncAt();
@@ -33,14 +29,8 @@ class SyncService {
     _sync();
     _timer = Timer.periodic(const Duration(minutes: 15), (_) => _sync());
   }
-
-  Future<void> stopSync() async {
-    _timer?.cancel();
-    _log('Синхронизация остановлена');
-  }
-
+  Future<void> stopSync() async { _timer?.cancel(); _log('Синхронизация остановлена'); }
   Future<void> syncNow() async { await _sync(); }
-
   Future<void> _ensureDeviceId() async {
     if (_deviceId != null) return;
     final prefs = await SharedPreferences.getInstance();
@@ -51,24 +41,20 @@ class SyncService {
       _log('Создан device_id: $_deviceId');
     }
   }
-
   String _generateDeviceId() {
     final now = DateTime.now().millisecondsSinceEpoch;
     return 'device_${now}_${now.hashCode.toRadixString(16)}';
   }
-
   Future<void> _loadLastSyncAt() async {
     final prefs = await SharedPreferences.getInstance();
     final ts = prefs.getInt('last_sync_at');
     if (ts != null) _lastSyncAt = DateTime.fromMillisecondsSinceEpoch(ts);
   }
-
   Future<void> _saveLastSyncAt(DateTime dt) async {
     _lastSyncAt = dt;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('last_sync_at', dt.millisecondsSinceEpoch);
   }
-
   void _log(String message, {bool isError = false}) {
     final entry = SyncLogEntry(timestamp: DateTime.now(), message: message, isError: isError);
     _logs.insert(0, entry);
@@ -76,7 +62,6 @@ class SyncService {
     _notifyState();
     print('[Sync] ${isError ? "ОШИБКА" : "INFO"}: $message');
   }
-
   void _notifyState() {
     _getPendingCounts().then((counts) {
       final state = SyncState(
@@ -92,16 +77,15 @@ class SyncService {
       onStateChanged?.call(state);
     });
   }
-
   Future<List<int>> _getPendingCounts() async {
     try {
       final sugar = await _db.getAllUnsyncedSugarRecords();
       final food = await _db.getAllUnsyncedFoodEntries();
+      final manual = await _db.getAllUnsyncedManualProducts();
       final deletions = await _db.getPendingDeletionsCount();
-      return [sugar.length, food.length, 0, deletions];
+      return [sugar.length, food.length, manual.length, deletions];
     } catch (_) { return [0, 0, 0, 0]; }
   }
-
   Future<void> _sync() async {
     if (_isSyncing) { _log('Синхронизация уже выполняется, пропускаем'); return; }
     _isSyncing = true;
@@ -118,37 +102,44 @@ class SyncService {
       await safe('Push/Питание (разовое)', _pushFoodEntries);
       await safe('Push/Питание (приёмы)', _pushMealEntries);
       await safe('Push/Питание (продукты)', _pushMealProducts);
+      await safe('Push/Ручные продукты', _pushManualProducts);
+      await safe('Push/Лекарства (приёмы)', _pushMedicationEntries);
+      await safe('Push/Лекарства (продукты)', _pushMedicationProducts);
       await safe('Push/Удаления', _pushDeletions);
       await safe('Pull/Сахар', _pullSugarRecords);
       await safe('Pull/Питание (разовое)', _pullFoodEntries);
       await safe('Pull/Питание (приёмы)', _pullMealEntries);
       await safe('Pull/Питание (продукты)', _pullMealProducts);
+      await safe('Pull/Ручные продукты', _pullManualProducts);
+      await safe('Pull/Лекарства (приёмы)', _pullMedicationEntries);
+      await safe('Pull/Лекарства (продукты)', _pullMedicationProducts);
       if (errors == 0) { _saveLastSyncAt(DateTime.now()); _log('Синхронизация завершена успешно'); }
       else { _log('Синхронизация завершена с ошибками ($errors)', isError: true); }
     } catch (e) { _log('Ошибка синхронизации: $e', isError: true); }
     finally { _isSyncing = false; _notifyState(); }
   }
-
   Future<bool> _checkHealth() async {
     try {
       final response = await http.get(Uri.parse('$baseUrl/health'), headers: _headers).timeout(const Duration(seconds: 5));
       return response.statusCode == 200;
     } catch (_) { return false; }
   }
-
   Map<String, String> get _headers => {'Content-Type': 'application/json', 'Authorization': 'Bearer $token', 'X-Device-Id': _deviceId ?? ''};
-
   Future<void> _pushSugarRecords() async {
     final records = await _db.getAllUnsyncedSugarRecords();
     if (records.isEmpty) { _log('Сахар: нет изменений для отправки'); return; }
     final payload = records.map((r) => {'local_id': r.id, 'date_time': r.dateTime.toIso8601String(), 'value': r.value, 'unit': r.unit, 'context': r.context, 'note': r.note, 'updated_at': r.updatedAt.toIso8601String()}).toList();
     final response = await http.post(Uri.parse('$baseUrl/api/sync/push/sugar'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
     if (response.statusCode == 200) {
-      for (final r in records) { if (r.id != null) await _db.markSugarRecordSynced(r.id!); }
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final r in records) {
+        final serverId = mapping[r.id.toString()];
+        await _db.markSugarRecordSynced(r.id!, serverId: serverId is int ? serverId : null);
+      }
       _log('Сахар: отправлено ${records.length} записей');
     } else { _log('Сахар: ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pushMealEntries() async {
     final entries = await _db.getAllUnsyncedMealEntries();
     if (entries.isEmpty) { _log('Питание (приёмы): нет изменений для отправки'); return; }
@@ -168,7 +159,6 @@ class SyncService {
       else _log('Питание (приёмы): отправлено ${mapping.length}');
     } else { _log('Питание (приёмы): ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pushMealProducts() async {
     final products = await _db.getAllUnsyncedMealProducts();
     if (products.isEmpty) { _log('Питание (продукты): нет изменений для отправки'); return; }
@@ -188,7 +178,56 @@ class SyncService {
       else _log('Питание (продукты): отправлено ${mapping.length}');
     } else { _log('Питание (продукты): ошибка отправки ${response.statusCode}', isError: true); }
   }
-
+  Future<void> _pushManualProducts() async {
+    final products = await _db.getAllUnsyncedManualProducts();
+    if (products.isEmpty) { _log('Ручные продукты: нет изменений для отправки'); return; }
+    final payload = products.map((p) => {'local_id': p['id'], 'name': p['name'], 'kcal': p['kcal'], 'proteins': p['proteins'], 'fats': p['fats'], 'carbs': p['carbs'], 'sugars': p['sugars']}).toList();
+    final response = await http.post(Uri.parse('$baseUrl/api/sync/push/manual_products'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final p in products) {
+        final localId = p['id'] as int;
+        final serverId = mapping[localId.toString()];
+        await _db.markManualProductSynced(localId, serverId: serverId is int ? serverId : null);
+      }
+      _log('Ручные продукты: отправлено ${products.length}');
+    } else { _log('Ручные продукты: ошибка отправки ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pushMedicationEntries() async {
+    final entries = await _db.getAllUnsyncedMedicationEntries();
+    if (entries.isEmpty) { _log('Лекарства (приёмы): нет изменений для отправки'); return; }
+    final nowIso = DateTime.now().toIso8601String();
+    final payload = entries.map((e) => {'local_id': e['id'], 'date_time': e['date_time'], 'created_at': e['created_at'], 'updated_at': e['updated_at'] ?? nowIso}).toList();
+    final response = await http.post(Uri.parse('$baseUrl/api/sync/push/medication_entries'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final e in entries) {
+        final localId = e['id'] as int;
+        final serverId = mapping[localId.toString()];
+        if (serverId is int) await _db.markMedicationEntrySynced(localId, serverId: serverId);
+      }
+      _log('Лекарства (приёмы): отправлено ${entries.length}');
+    } else { _log('Лекарства (приёмы): ошибка отправки ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pushMedicationProducts() async {
+    final products = await _db.getAllUnsyncedMedicationProducts();
+    if (products.isEmpty) { _log('Лекарства (продукты): нет изменений для отправки'); return; }
+    final nowIso = DateTime.now().toIso8601String();
+    final payload = products.map((p) => {'local_id': p['id'], 'medication_local_id': p['medication_id'], 'product_name': p['product_name'], 'mnn': p['mnn'], 'dosage_form': p['dosage_form'], 'amount': p['amount'], 'unit': p['unit'], 'dosage': p['dosage'], 'updated_at': p['updated_at'] ?? nowIso}).toList();
+    final response = await http.post(Uri.parse('$baseUrl/api/sync/push/medication_products'), headers: _headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
+      final mapping = (result['mapping'] as Map<String, dynamic>?) ?? const {};
+      for (final p in products) {
+        final localId = p['id'] as int;
+        final serverId = mapping[localId.toString()];
+        if (serverId is int) await _db.markMedicationProductSynced(localId, serverId: serverId);
+      }
+      _log('Лекарства (продукты): отправлено ${products.length}');
+    } else { _log('Лекарства (продукты): ошибка отправки ${response.statusCode}', isError: true); }
+  }
   Future<void> _pushFoodEntries() async {
     final entries = await _db.getAllUnsyncedFoodEntries();
     if (entries.isEmpty) { _log('Питание (разовое): нет изменений для отправки'); return; }
@@ -208,7 +247,6 @@ class SyncService {
       else _log('Питание (разовое): отправлено ${mapping.length}');
     } else { _log('Питание (разовое): ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pushDeletions() async {
     final deletions = await _db.getPendingDeletions();
     if (deletions.isEmpty) { _log('Удаления: нет pending удалений'); return; }
@@ -220,7 +258,6 @@ class SyncService {
       _log('Удаления: отправлено ${deletions.length} записей');
     } else { _log('Удаления: ошибка отправки ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pullSugarRecords() async {
     final since = _lastSyncAt?.toIso8601String() ?? '';
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/sugar?since=$since'), headers: _headers).timeout(const Duration(seconds: 30));
@@ -230,7 +267,6 @@ class SyncService {
       for (final item in data) { await _db.upsertSugarRecordFromServer(item as Map<String, dynamic>); }
     } else { _log('Сахар: ошибка получения ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pullMealEntries() async {
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/meal_entries'), headers: _headers).timeout(const Duration(seconds: 30));
     if (response.statusCode == 200) {
@@ -239,7 +275,6 @@ class SyncService {
       for (final item in data) { await _db.upsertMealEntryFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
     } else { _log('Питание (приёмы): ошибка получения ${response.statusCode}', isError: true); }
   }
-
   Future<void> _pullMealProducts() async {
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/meal_products'), headers: _headers).timeout(const Duration(seconds: 30));
     if (response.statusCode == 200) {
@@ -248,7 +283,30 @@ class SyncService {
       for (final item in data) { await _db.upsertMealProductFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
     } else { _log('Питание (продукты): ошибка получения ${response.statusCode}', isError: true); }
   }
-
+  Future<void> _pullManualProducts() async {
+    final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/manual_products'), headers: _headers).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as List;
+      _log('Ручные продукты: получено ${data.length} записей с сервера');
+      for (final item in data) { await _db.upsertManualProductFromServer(item as Map<String, dynamic>); }
+    } else { _log('Ручные продукты: ошибка получения ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pullMedicationEntries() async {
+    final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/medication_entries'), headers: _headers).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as List;
+      _log('Лекарства (приёмы): получено ${data.length} записей с сервера');
+      for (final item in data) { await _db.upsertMedicationEntryFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
+    } else { _log('Лекарства (приёмы): ошибка получения ${response.statusCode}', isError: true); }
+  }
+  Future<void> _pullMedicationProducts() async {
+    final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/medication_products'), headers: _headers).timeout(const Duration(seconds: 30));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as List;
+      _log('Лекарства (продукты): получено ${data.length} записей с сервера');
+      for (final item in data) { await _db.upsertMedicationProductFromServer(item as Map<String, dynamic>, myDeviceId: _deviceId); }
+    } else { _log('Лекарства (продукты): ошибка получения ${response.statusCode}', isError: true); }
+  }
   Future<void> _pullFoodEntries() async {
     final since = _lastSyncAt?.toIso8601String() ?? '';
     final response = await http.get(Uri.parse('$baseUrl/api/sync/pull/food?since=$since'), headers: _headers).timeout(const Duration(seconds: 30));
@@ -258,7 +316,6 @@ class SyncService {
       for (final item in data) { await _db.upsertFoodEntryFromServer(item as Map<String, dynamic>); }
     } else { _log('Питание (разовое): ошибка получения ${response.statusCode}', isError: true); }
   }
-
   Future<String?> exportBackup() async {
     try {
       final db = await _db.database;
@@ -275,7 +332,6 @@ class SyncService {
       return backupFile.path;
     } catch (e) { _log('Ошибка бэкапа: $e', isError: true); return null; }
   }
-
   Future<bool> importBackup(String filePath) async {
     try {
       final sourceFile = File(filePath);

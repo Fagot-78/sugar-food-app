@@ -2,20 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../database/database_helper.dart';
 import '../services/local_food_service.dart';
+import '../services/export_service.dart';
 import '../config.dart';
 import '../utils/theme_manager.dart';
 import 'diagnostics_screen.dart';
 import 'sync_screen.dart';
 import 'backup_screen.dart';
 import 'log_viewer_screen.dart';
-
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
-
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
-
 class _SettingsScreenState extends State<SettingsScreen> {
   double _minSugar = 4.0;
   double _maxSugar = 7.0;
@@ -24,18 +22,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   double _caloriePerMeal = 800;
   String _sugarUnit = 'mmol/L';
   final LocalFoodService _localFoodService = LocalFoodService();
+  final ExportService _exportService = ExportService();
   bool _isDownloading = false;
   double _downloadProgress = 0.0;
   int? _dbSizeMb;
   bool _dbAvailable = false;
-
   @override
   void initState() {
     super.initState();
     _loadSettings();
     _checkDatabaseStatus();
   }
-
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
@@ -47,29 +44,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _sugarUnit = prefs.getString('sugar_unit') ?? 'mmol/L';
     });
   }
-
   Future<void> _saveSugar() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('min_sugar', _minSugar);
     await prefs.setDouble('max_sugar', _maxSugar);
   }
-
   Future<void> _saveCalories() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('calorie_min', _minCalories);
     await prefs.setDouble('calorie_max', _maxCalories);
   }
-
   Future<void> _saveCaloriePerMeal() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('calorie_per_meal', _caloriePerMeal);
   }
-
   Future<void> _saveUnit() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('sugar_unit', _sugarUnit);
   }
-
   Future<void> _checkDatabaseStatus() async {
     final available = await _localFoodService.isDbAvailable();
     int? size;
@@ -81,7 +73,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
     }
   }
-
   Future<void> _downloadDatabase() async {
     if (_isDownloading) return;
     final confirm = await showDialog<bool>(
@@ -133,7 +124,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) setState(() => _isDownloading = false);
     }
   }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -167,6 +157,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     context,
                     MaterialPageRoute(builder: (_) => const BackupScreen()),
                   ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          Text('Отчёт', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.picture_as_pdf, color: Colors.red),
+                  title: const Text('Отчёт в PDF'),
+                  subtitle: const Text('Сводка, графики и дневник за период'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _exportService.showPdfExportDialog(context),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.copy_all),
+                  title: const Text('Удалить дубликаты'),
+                  subtitle: const Text('Очистить повторяющиеся записи сахара и питания'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final confirm = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Удалить дубликаты?'),
+                        content: const Text(
+                          'Будут удалены повторяющиеся записи сахара '
+                          '(одинаковые дата+время+значение+контекст). '
+                          'Лекарства и питание не затрагиваются.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            child: const Text('Отмена'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('Удалить'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirm == true) {
+                      await DatabaseHelper.instance.removeSugarDuplicates();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Дубликаты сахара удалены')),
+                        );
+                      }
+                    }
+                  },
                 ),
               ],
             ),

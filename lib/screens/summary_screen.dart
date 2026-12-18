@@ -40,11 +40,19 @@ class _SummaryScreenState extends State<SummaryScreen> {
   double _maxSugarRange = 7.0;
   List<FlSpot> _calorieSpots = [];
   double _calorieMaxDays = 1;
-
-  // Данные для почасового графика сахара
   final Map<int, double> _hourlySugarAvg = {};
   final Map<int, int> _hourlySugarCount = {};
   double _hourlyYMax = 0;
+  final Map<String, double> _contextSugarAvg = {};
+  final Map<String, int> _contextSugarCount = {};
+
+  static const List<({String key, String label, Color color})> _contextMeta = [
+    (key: 'fasting',     label: 'Натощак',    color: Color(0xFF1E88E5)),
+    (key: 'before_meal', label: 'До еды',     color: Color(0xFF43A047)),
+    (key: 'after_meal',  label: 'После еды',  color: Color(0xFFFB8C00)),
+    (key: 'bedtime',     label: 'Перед сном', color: Color(0xFF8E24AA)),
+    (key: 'other',       label: 'Другое',     color: Color(0xFF757575)),
+  ];
 
   @override
   void initState() {
@@ -117,7 +125,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
           values.where((v) => v >= _minSugarRange && v <= _maxSugarRange).length;
     }
 
-    // Почасовая агрегация сахара
     final hourSums = <int, double>{};
     final hourCounts = <int, int>{};
     for (final r in sugarRecords) {
@@ -133,12 +140,25 @@ class _SummaryScreenState extends State<SummaryScreen> {
       if (avg > hourlyYMax) hourlyYMax = avg;
     }
 
+    final contextSums = <String, double>{};
+    final contextCounts = <String, int>{};
+    for (final r in sugarRecords) {
+      final c = r.context.isEmpty ? 'other' : r.context;
+      contextSums[c] = (contextSums[c] ?? 0) + r.value;
+      contextCounts[c] = (contextCounts[c] ?? 0) + 1;
+    }
+    final contextAvg = <String, double>{};
+    for (final entry in contextSums.entries) {
+      contextAvg[entry.key] = entry.value / contextCounts[entry.key]!;
+    }
+
     final mealsByDay = <String, List<MealEntry>>{};
     for (final meal in meals) {
       final key =
           '${meal.dateTime.year}-${meal.dateTime.month.toString().padLeft(2, '0')}-${meal.dateTime.day.toString().padLeft(2, '0')}';
       mealsByDay.putIfAbsent(key, () => []).add(meal);
     }
+
     double totalCalories = 0, totalProteins = 0, totalFats = 0, totalCarbs = 0;
     int daysWithinGoal = 0;
     final calorieByDay = <String, double>{};
@@ -158,6 +178,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
       totalCarbs += dayCarbs;
       if (dayCalories <= _calorieGoal) daysWithinGoal++;
     }
+
     final daysWithMeals = mealsByDay.length;
     final avgCalories =
         daysWithMeals > 0 ? (totalCalories / daysWithMeals) : 0.0;
@@ -165,6 +186,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
         daysWithMeals > 0 ? (totalProteins / daysWithMeals) : 0.0;
     final avgFats = daysWithMeals > 0 ? (totalFats / daysWithMeals) : 0.0;
     final avgCarbs = daysWithMeals > 0 ? (totalCarbs / daysWithMeals) : 0.0;
+
     final periodDays = end.difference(start).inDays <= 0
         ? 1.0
         : end.difference(start).inDays.toDouble();
@@ -201,6 +223,12 @@ class _SummaryScreenState extends State<SummaryScreen> {
           ..clear()
           ..addAll(hourCounts);
         _hourlyYMax = hourlyYMax;
+        _contextSugarAvg
+          ..clear()
+          ..addAll(contextAvg);
+        _contextSugarCount
+          ..clear()
+          ..addAll(contextCounts);
         _isLoading = false;
       });
     }
@@ -244,11 +272,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     _buildSugarStatsCard(theme),
                     const SizedBox(height: 16),
                     SugarGraph(
-                      records: _sugarRecords,
-                      minRange: _minSugarRange,
-                      maxRange: _maxSugarRange),
+                        records: _sugarRecords,
+                        minRange: _minSugarRange,
+                        maxRange: _maxSugarRange),
                     const SizedBox(height: 24),
                     _buildHourlySugarGraph(theme),
+                    const SizedBox(height: 24),
+                    _buildContextSugarChart(theme),
                     const SizedBox(height: 24),
                   ],
                   if (_daysWithMeals > 0) ...[
@@ -284,10 +314,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
     );
   }
 
-  /// Почасовой график сахара: X = 0..23 часа, Y = среднее значение
   Widget _buildHourlySugarGraph(ThemeData theme) {
     if (_hourlySugarAvg.isEmpty) return const SizedBox.shrink();
-
     final spots = <FlSpot>[];
     for (int h = 0; h < 24; h++) {
       if (_hourlySugarAvg.containsKey(h)) {
@@ -414,6 +442,167 @@ class _SummaryScreenState extends State<SummaryScreen> {
     );
   }
 
+  Widget _buildContextSugarChart(ThemeData theme) {
+    final presentContexts = _contextMeta
+        .where((m) => _contextSugarAvg.containsKey(m.key))
+        .toList();
+
+    if (presentContexts.isEmpty) return const SizedBox.shrink();
+
+    final barGroups = <BarChartGroupData>[];
+    for (int i = 0; i < presentContexts.length; i++) {
+      final meta = presentContexts[i];
+      final avg = _contextSugarAvg[meta.key]!;
+      barGroups.add(
+        BarChartGroupData(
+          x: i,
+          barRods: [
+            BarChartRodData(
+              toY: avg,
+              color: meta.color,
+              width: 28,
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(6),
+                topRight: Radius.circular(6),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final maxYValue = presentContexts
+        .map((m) => _contextSugarAvg[m.key]!)
+        .reduce((a, b) => a > b ? a : b);
+    final chartMaxY = (maxYValue * 1.25).clamp(8.0, double.infinity);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('Сахар по типу замера', style: theme.textTheme.titleMedium),
+            const SizedBox(width: 8),
+            Icon(Icons.bar_chart, size: 18, color: Colors.grey.shade600),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Среднее значение сахара в зависимости от контекста измерения',
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 260,
+          child: BarChart(
+            BarChartData(
+              alignment: BarChartAlignment.spaceAround,
+              maxY: chartMaxY,
+              minY: 0,
+              barGroups: barGroups,
+              gridData: FlGridData(
+                show: true,
+                drawVerticalLine: false,
+                horizontalInterval: 1,
+                getDrawingHorizontalLine: (value) => FlLine(
+                  color: Colors.grey.shade200,
+                  strokeWidth: 1,
+                ),
+              ),
+              titlesData: FlTitlesData(
+                leftTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 40,
+                    interval: 1,
+                    getTitlesWidget: (value, meta) {
+                      if (value == 0) return const Text('');
+                      return Text(
+                        value.toStringAsFixed(0),
+                        style: const TextStyle(fontSize: 10),
+                      );
+                    },
+                  ),
+                ),
+                bottomTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 36,
+                    getTitlesWidget: (value, meta) {
+                      final idx = value.round();
+                      if (idx < 0 || idx >= presentContexts.length) {
+                        return const Text('');
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          presentContexts[idx].label,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: presentContexts[idx].color,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              borderData: FlBorderData(show: false),
+              barTouchData: BarTouchData(
+                touchTooltipData: BarTouchTooltipData(
+                  getTooltipItem: (group, groupIndex, rod, rodIndex) {
+                    final meta = presentContexts[group.x];
+                    final avg = _contextSugarAvg[meta.key]!;
+                    final count = _contextSugarCount[meta.key]!;
+                    return BarTooltipItem(
+                      '${meta.label}\n'
+                      'Среднее: ${avg.toStringAsFixed(2)} ммоль/л\n'
+                      'Замеров: $count',
+                      TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 6,
+          children: presentContexts
+              .map((m) => Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          color: m.color,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        m.label,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ],
+                  ))
+              .toList(),
+        ),
+      ],
+    );
+  }
+
   Widget _buildSugarStatsCard(ThemeData theme) {
     final normalPercent =
         _sugarTotal > 0 ? (_sugarInNormal / _sugarTotal * 100).round() : 0;
@@ -471,9 +660,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('${_avgCalories.round()}',
                     style: const TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.orange)),
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.orange)),
               ],
             ),
             const SizedBox(height: 12),
@@ -505,8 +694,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('$goalPercent%',
                     style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: goalPercent >= 70 ? Colors.green : Colors.orange)),
+                        fontWeight: FontWeight.bold,
+                        color: goalPercent >= 70 ? Colors.green : Colors.orange)),
               ],
             ),
           ],
@@ -522,6 +711,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     final maxY = (yMax * 1.15).ceilToDouble();
     final xInterval =
         (_calorieMaxDays / 6).ceilToDouble().clamp(1.0, double.infinity);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -532,9 +722,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
           child: LineChart(
             LineChartData(
               gridData: FlGridData(
-                show: true,
-                drawHorizontalLine: true,
-                drawVerticalLine: false),
+                  show: true,
+                  drawHorizontalLine: true,
+                  drawVerticalLine: false),
               titlesData: FlTitlesData(
                 leftTitles: AxisTitles(
                   sideTitles: SideTitles(
