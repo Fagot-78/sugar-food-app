@@ -192,7 +192,11 @@ class _BackupScreenState extends State<BackupScreen> {
       final manualProducts = <Map<String, dynamic>>[];
       for (final product in allManual) {
         final name = product['name'] as String?;
-        if (name != null && manualSeen.add(name)) manualProducts.add(product);
+        if (name != null && manualSeen.add(name)) {
+    final gi = product['gi'];
+    if (gi != null) product['gi'] = gi;
+    manualProducts.add(product);
+  }
       }
       final medEntrySeen = <String>{};
       final medEntries = <Map<String, dynamic>>[];

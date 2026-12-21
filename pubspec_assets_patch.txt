@@ -1,0 +1,9 @@
+--- В pubspec.yaml найдите секцию flutter: и добавьте assets:
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/food_database.db
+
+Если секции assets ещё нет — создайте её.
+Также убедитесь, что файл food_database.db лежит в папке assets/ проекта.

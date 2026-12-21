@@ -34,7 +34,7 @@ class DatabaseHelper {
   Future<Database> _initDatabase() async {
     final dbPath = await sqflite.getDatabasesPath();
     final path = join(dbPath, _dbName);
-    return openDatabase(path, version: 16, onCreate: _onCreate, onUpgrade: _onUpgrade);
+    return openDatabase(path, version: 17, onCreate: _onCreate, onUpgrade: _onUpgrade);
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -94,6 +94,9 @@ class DatabaseHelper {
       try { await db.execute('ALTER TABLE manual_products ADD COLUMN server_id INTEGER'); } catch (_) {}
       try { await db.execute('ALTER TABLE manual_products ADD COLUMN synced INTEGER DEFAULT 0'); } catch (_) {}
       await _deduplicateSugar(db);
+    }
+    if (oldVersion < 17) {
+      try { await db.execute('ALTER TABLE manual_products ADD COLUMN gi INTEGER'); } catch (_) {}
     }
   }
 
@@ -180,7 +183,7 @@ class DatabaseHelper {
 
   Future<void> _createManualProductTable(Database db) async {
     await db.execute(
-      'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, last_used_at TEXT, use_count INTEGER DEFAULT 0, synced INTEGER DEFAULT 0, server_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
+      'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, gi INTEGER, last_used_at TEXT, use_count INTEGER DEFAULT 0, synced INTEGER DEFAULT 0, server_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
   Future<void> _createProductUsageTable(Database db) async {
@@ -365,12 +368,14 @@ class DatabaseHelper {
     final db = await database;
     final results = await db.query('manual_products', orderBy: 'name ASC');
     return results.map((m) => FoodProduct(
-      id: m['id'] as int?, name: m['name'] as String,
+      id: m['id'] as int?,
+      name: m['name'] as String,
       calories100g: (m['kcal'] as num?)?.toDouble(),
       proteins100g: (m['proteins'] as num?)?.toDouble(),
       fats100g: (m['fats'] as num?)?.toDouble(),
       carbs100g: (m['carbs'] as num?)?.toDouble(),
       sugar100g: (m['sugars'] as num?)?.toDouble(),
+      gi: m['gi'] as int?,
       isManual: true,
     )).toList();
   }
@@ -378,9 +383,13 @@ class DatabaseHelper {
   Future<int> insertManualProduct(FoodProduct product) async {
     final db = await database;
     final id = await db.insert('manual_products', {
-      'name': product.name, 'kcal': product.calories100g ?? 0,
-      'proteins': product.proteins100g ?? 0, 'fats': product.fats100g ?? 0,
-      'carbs': product.carbs100g ?? 0, 'sugars': product.sugar100g ?? 0,
+      'name': product.name,
+      'kcal': product.calories100g ?? 0,
+      'proteins': product.proteins100g ?? 0,
+      'fats': product.fats100g ?? 0,
+      'carbs': product.carbs100g ?? 0,
+      'sugars': product.sugar100g ?? 0,
+      'gi': product.gi,
       'synced': 0,
     });
     notifyChanges();
@@ -390,9 +399,13 @@ class DatabaseHelper {
   Future<int> updateManualProduct(FoodProduct product, int id) async {
     final db = await database;
     final res = await db.update('manual_products', {
-      'name': product.name, 'kcal': product.calories100g ?? 0,
-      'proteins': product.proteins100g ?? 0, 'fats': product.fats100g ?? 0,
-      'carbs': product.carbs100g ?? 0, 'sugars': product.sugar100g ?? 0,
+      'name': product.name,
+      'kcal': product.calories100g ?? 0,
+      'proteins': product.proteins100g ?? 0,
+      'fats': product.fats100g ?? 0,
+      'carbs': product.carbs100g ?? 0,
+      'sugars': product.sugar100g ?? 0,
+      'gi': product.gi,
       'synced': 0,
     }, where: 'id = ?', whereArgs: [id]);
     notifyChanges();
@@ -410,12 +423,14 @@ class DatabaseHelper {
     final db = await database;
     final results = await db.query('manual_products', where: 'name LIKE ?', whereArgs: ['%$query%'], limit: 20);
     return results.map((m) => FoodProduct(
-      id: m['id'] as int?, name: m['name'] as String,
+      id: m['id'] as int?,
+      name: m['name'] as String,
       calories100g: (m['kcal'] as num?)?.toDouble(),
       proteins100g: (m['proteins'] as num?)?.toDouble(),
       fats100g: (m['fats'] as num?)?.toDouble(),
       carbs100g: (m['carbs'] as num?)?.toDouble(),
       sugar100g: (m['sugars'] as num?)?.toDouble(),
+      gi: m['gi'] as int?,
       isManual: true,
     )).toList();
   }
@@ -733,7 +748,8 @@ class DatabaseHelper {
       if (existing.isNotEmpty) {
         await db.update('manual_products', {
           'name': data['name'], 'kcal': data['kcal'], 'proteins': data['proteins'],
-          'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'], 'synced': 1,
+          'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'],
+          'gi': data['gi'], 'synced': 1,
         }, where: 'id = ?', whereArgs: [existing.first['id']]);
         return;
       }
@@ -744,7 +760,8 @@ class DatabaseHelper {
       if (byName.isNotEmpty) {
         await db.update('manual_products', {
           'kcal': data['kcal'], 'proteins': data['proteins'], 'fats': data['fats'],
-          'carbs': data['carbs'], 'sugars': data['sugars'], 'server_id': serverId, 'synced': 1,
+          'carbs': data['carbs'], 'sugars': data['sugars'], 'gi': data['gi'],
+          'server_id': serverId, 'synced': 1,
         }, where: 'id = ?', whereArgs: [byName.first['id']]);
         return;
       }
@@ -752,7 +769,7 @@ class DatabaseHelper {
     await db.insert('manual_products', {
       'name': name, 'kcal': data['kcal'], 'proteins': data['proteins'],
       'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'],
-      'server_id': serverId, 'synced': 1,
+      'gi': data['gi'], 'server_id': serverId, 'synced': 1,
     });
   }
 

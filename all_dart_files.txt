@@ -354,7 +354,8 @@ class ApiService {
 ФАЙЛ: /home/fagot/sugar-food-app/lib/services/local_food_service.dart
 ========================================================
 import 'dart:io';
-import 'package:http/http.dart' as http;
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
@@ -362,170 +363,152 @@ import '../models/food_product.dart';
 import '../utils/app_logger.dart';
 
 class LocalFoodService {
-  static Database? _productsDb;
-  static const String _dbFileName = 'products.db';
-  static const String _serverUrl = 'http://192.168.1.92:8888/products.db.gz';
+  static Database? _db;
+  static const String _dbFileName = 'food_database.db';
+  static const String _assetsDbPath = 'assets/food_database.db';
+
+  Future<String> _dbPath() async {
+    final dir = await getApplicationDocumentsDirectory();
+    return join(dir.path, _dbFileName);
+  }
 
   Future<bool> isDbAvailable() async {
-    final dir = await getApplicationDocumentsDirectory();
-    return File(join(dir.path, _dbFileName)).existsSync();
+    final p = await _dbPath();
+    final exists = File(p).existsSync();
+    debugPrint('[LocalFoodService] isDbAvailable: $exists (path=$p)');
+    return exists;
   }
 
-  Future<void> downloadDatabase({Function(double)? onProgress}) async {
-    final dir = await getApplicationDocumentsDirectory();
-    final dbPath = join(dir.path, _dbFileName);
-    final gzPath = '$dbPath.gz';
-
-    final request = http.Request('GET', Uri.parse(_serverUrl));
-    final response = await request.send();
-    if (response.statusCode != 200) {
-      throw Exception('Ошибка загрузки: ${response.statusCode}');
-    }
-
-    final totalBytes = response.contentLength ?? 0;
-    int receivedBytes = 0;
-    final sink = File(gzPath).openWrite();
-    await for (final chunk in response.stream) {
-      sink.add(chunk);
-      receivedBytes += chunk.length;
-      if (onProgress != null && totalBytes > 0) {
-        onProgress(receivedBytes / totalBytes);
-      }
-    }
-    await sink.close();
-
-    final dbFile = File(dbPath);
-    if (await dbFile.exists()) await dbFile.delete();
-
-    final gunzipResult = await Process.run('gunzip', ['-f', gzPath]);
-    if (gunzipResult.exitCode != 0) {
-      throw Exception('Ошибка распаковки: ${gunzipResult.stderr}');
-    }
-
-    await closeDatabase();
-    await AppLogger.log('✅ База продуктов успешно загружена и распакована', level: 'SUCCESS');
-  }
-
-  Future<Database> _openProductsDb() async {
-    if (_productsDb?.isOpen == true) return _productsDb!;
-    final dir = await getApplicationDocumentsDirectory();
-    final path = join(dir.path, _dbFileName);
-    _productsDb = await openDatabase(path, readOnly: true);
-    
-    try {
-      final cols = await _productsDb!.rawQuery('PRAGMA table_info(products)');
-      await AppLogger.log('БД открыта. Колонки products: ${cols.map((c) => c['name']).join(', ')}');
-    } catch (e) {
-      await AppLogger.log('Ошибка чтения схемы БД: $e', level: 'ERROR');
-    }
-    
-    return _productsDb!;
-  }
-
-  Future<void> closeDatabase() async {
-    if (_productsDb?.isOpen == true) await _productsDb!.close();
-    _productsDb = null;
-  }
-
-  List<String> _tokenize(String query) {
-    final regex = RegExp(r'[а-яёa-z0-9]+');
-    return regex
-        .allMatches(query.toLowerCase())
-        .map((m) => m.group(0)!)
-        .where((w) => w.length >= 2)
-        .toList();
-  }
-
-  double? _parseDouble(dynamic value) {
-    if (value == null) return null;
-    if (value is num) return value.toDouble();
-    if (value is String) {
-      final cleaned = value.replaceAll(',', '.').trim();
-      return cleaned.isEmpty ? null : double.tryParse(cleaned);
+  Future<int?> getDatabaseSizeMb() async {
+    final p = await _dbPath();
+    final f = File(p);
+    if (await f.exists()) {
+      return (await f.length()) ~/ (1024 * 1024);
     }
     return null;
   }
 
-  Future<List<FoodProduct>> searchProducts(String query) async {
-    if (query.trim().isEmpty) return [];
+  Future<void> copyDatabaseFromAssets() async {
+    final p = await _dbPath();
+    if (await File(p).exists()) {
+      debugPrint('[LocalFoodService] База уже существует');
+      return;
+    }
+    debugPrint('[LocalFoodService] Копируем базу из assets...');
     try {
-      final db = await _openProductsDb();
-      final tokens = _tokenize(query);
-      if (tokens.isEmpty) return [];
+      final data = await rootBundle.load(_assetsDbPath);
+      final bytes = data.buffer.asUint8List();
+      await File(p).writeAsBytes(bytes);
+      debugPrint('[LocalFoodService] База скопирована (${bytes.length} байт)');
+    } catch (e) {
+      debugPrint('[LocalFoodService] Ошибка копирования: $e');
+      rethrow;
+    }
+  }
 
-      final subqueries = tokens
-          .map((_) => 'SELECT product_id FROM product_words INDEXED BY idx_word WHERE word LIKE ?')
-          .join(' INTERSECT ');
-      final params = tokens.map((t) => '$t%').toList();
+  Future<Database> _getDb() async {
+    if (_db != null && _db!.isOpen) return _db!;
+    final p = await _dbPath();
+    debugPrint('[LocalFoodService] Открываем БД: $p');
+    _db = await openDatabase(p, singleInstance: false);
+    return _db!;
+  }
 
-      final results = await db.rawQuery('''
-        SELECT p.code, p.name, p.brands, p.countries,
-        p.kcal, p.proteins, p.fats, p.carbs, p.sugars, p.fiber, p.salt,
-        p.ingredients, p.categories,
-        p.polyols, p.sorbitol, p.maltitol, p.isomalt, p.erythritol,
-        p.starch, p.added_sugars,
-        p.sucrose, p.glucose, p.fructose, p.lactose, p.maltose, p.maltodextrins,
-        p.serving_size, p.serving_quantity,
-        p.states, p.additives, p.glycemic_index
+  Future<List<FoodProduct>> searchProducts(String query) async {
+    final q = query.trim();
+    debugPrint('[LocalFoodService] searchProducts("$q")');
+    if (q.isEmpty) return [];
+
+    try {
+      final db = await _getDb();
+      final rows = await db.rawQuery('''
+        SELECT p.catalog_id, p.name, p.gi, p.category_id,
+               u.cals, u.prot, u.fats, u.carb
         FROM products p
-        WHERE p.rowid IN ($subqueries)
-        ORDER BY length(p.name)
+        JOIN units u ON p.catalog_id = u.catalog_id AND u.idx = 0
+        WHERE p.name LIKE ?
+        ORDER BY length(p.name), p.name
         LIMIT 50
-      ''', params);
-
-      await AppLogger.log('✅ Поиск "$query": найдено ${results.length} продуктов', level: 'SUCCESS');
-
-      return results.map((m) => FoodProduct(
-        name: m['name'] as String? ?? 'Неизвестно',
-        barcode: m['code'] as String?,
-        calories100g: _parseDouble(m['kcal']),
-        proteins100g: _parseDouble(m['proteins']),
-        fats100g: _parseDouble(m['fats']),
-        carbs100g: _parseDouble(m['carbs']),
-        sugar100g: _parseDouble(m['sugars']),
-        brands: m['brands'] as String?,
-        countries: m['countries'] as String?,
-        ingredients: m['ingredients'] as String?,
-        categories: m['categories'] as String?,
-        fiber100g: _parseDouble(m['fiber']),
-        salt100g: _parseDouble(m['salt']),
-        polyols100g: _parseDouble(m['polyols']),
-        sorbitol100g: _parseDouble(m['sorbitol']),
-        maltitol100g: _parseDouble(m['maltitol']),
-        isomalt100g: _parseDouble(m['isomalt']),
-        erythritol100g: _parseDouble(m['erythritol']),
-        starch100g: _parseDouble(m['starch']),
-        addedSugars100g: _parseDouble(m['added_sugars']),
-        sucrose100g: _parseDouble(m['sucrose']),
-        glucose100g: _parseDouble(m['glucose']),
-        fructose100g: _parseDouble(m['fructose']),
-        lactose100g: _parseDouble(m['lactose']),
-        maltose100g: _parseDouble(m['maltose']),
-        maltodextrins100g: _parseDouble(m['maltodextrins']),
-        servingSize: m['serving_size'] as String?,
-        servingQuantity: _parseDouble(m['serving_quantity']),
-        states: m['states'] as String?,
-        additives: m['additives'] as String?,
-        glycemicIndex: _parseDouble(m['glycemic_index']),
-      )).toList();
-    } catch (e, stackTrace) {
-      await AppLogger.log('❌ ОШИБКА ПОИСКА "$query": $e\n$stackTrace', level: 'ERROR');
+      ''', ['%$q%']);
+      debugPrint('[LocalFoodService] LIKE нашёл ${rows.length} продуктов');
+      return rows.map((r) => FoodProduct.fromMap(r)).toList();
+    } catch (e, stack) {
+      debugPrint('[LocalFoodService] Ошибка поиска: $e');
+      debugPrint('[LocalFoodService] Stack: $stack');
       return [];
     }
   }
 
-  Future<List<Map<String, dynamic>>> searchGrlsDrugs(String query) async {
-    if (query.trim().isEmpty) return [];
+  Future<FoodProduct?> getProductById(int id) async {
     try {
-      final db = await _openProductsDb();
-      final tokens = _tokenize(query);
-      if (tokens.isEmpty) return [];
+      final db = await _getDb();
+      final rows = await db.rawQuery('''
+        SELECT p.catalog_id, p.name, p.gi, p.category_id,
+               u.cals, u.prot, u.fats, u.carb
+        FROM products p
+        JOIN units u ON p.catalog_id = u.catalog_id AND u.idx = 0
+        WHERE p.catalog_id = ?
+      ''', [id]);
+      if (rows.isEmpty) return null;
+      return FoodProduct.fromMap(rows.first);
+    } catch (e) {
+      debugPrint('[LocalFoodService] getProductById error: $e');
+      return null;
+    }
+  }
 
+  /// Получить список единиц измерения продукта
+  Future<List<Map<String, dynamic>>> getProductUnits(int catalogId) async {
+    try {
+      final db = await _getDb();
+      final rows = await db.rawQuery('''
+        SELECT unit_id, name, cals, prot, fats, carb, idx, unit_type
+        FROM units
+        WHERE catalog_id = ?
+        ORDER BY idx
+      ''', [catalogId]);
+      debugPrint('[LocalFoodService] getProductUnits($catalogId): ${rows.length} единиц');
+      return rows;
+    } catch (e) {
+      debugPrint('[LocalFoodService] getProductUnits error: $e');
+      return [];
+    }
+  }
+
+  Future<List<FoodProduct>> getPopularProducts({int limit = 20}) async {
+    try {
+      final db = await _getDb();
+      final rows = await db.rawQuery('''
+        SELECT p.catalog_id, p.name, p.gi, p.category_id,
+               u.cals, u.prot, u.fats, u.carb
+        FROM products p
+        JOIN units u ON p.catalog_id = u.catalog_id AND u.idx = 0
+        WHERE p.is_show = 1
+        ORDER BY p.name
+        LIMIT ?
+      ''', [limit]);
+      return rows.map((r) => FoodProduct.fromMap(r)).toList();
+    } catch (e) {
+      debugPrint('[LocalFoodService] getPopularProducts error: $e');
+      return [];
+    }
+  }
+
+  Future<List<FoodProduct>> getRecentProducts({int limit = 10}) async {
+    return [];
+  }
+
+  Future<List<Map<String, dynamic>>> searchGrlsDrugs(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return [];
+    try {
+      final db = await _getDb();
+      final tokens = q.toLowerCase().split(RegExp(r'\s+')).where((t) => t.length >= 2).toList();
+      if (tokens.isEmpty) return [];
       final subqueries = tokens
           .map((_) => 'SELECT id FROM grls_drugs WHERE trade_name LIKE ? OR mnn LIKE ?')
           .join(' INTERSECT ');
       final params = tokens.expand((t) => ['%$t%', '%$t%']).toList();
-
       final results = await db.rawQuery('''
         SELECT id, trade_name, mnn, dosage_form, manufacturer, reg_number, owner
         FROM grls_drugs
@@ -533,21 +516,18 @@ class LocalFoodService {
         ORDER BY length(trade_name)
         LIMIT 50
       ''', params);
-
       return results;
     } catch (e) {
-      await AppLogger.log('Ошибка поиска ГРЛС: $e', level: 'ERROR');
+      debugPrint('[LocalFoodService] Ошибка поиска ГРЛС: $e');
       return [];
     }
   }
 
-  Future<int?> getDatabaseSizeMb() async {
-    final dir = await getApplicationDocumentsDirectory();
-    final file = File(join(dir.path, _dbFileName));
-    if (await file.exists()) {
-      return (await file.length()) ~/ (1024 * 1024);
+  Future<void> close() async {
+    if (_db != null) {
+      await _db!.close();
+      _db = null;
     }
-    return null;
   }
 }
 
@@ -919,6 +899,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../database/database_helper.dart';
 import '../models/sugar_record.dart';
 import '../models/meal_entry.dart';
@@ -931,7 +912,7 @@ class ExportService {
   Future<void> showPdfExportDialog(BuildContext context) async {
     final now = DateTime.now();
     DateTimeRange range = DateTimeRange(
-      start: now.subtract(const Duration(days: 7)), end: now);
+        start: now.subtract(const Duration(days: 7)), end: now);
     String? saveDir;
     bool loading = false;
     await showDialog<void>(
@@ -940,52 +921,103 @@ class ExportService {
         builder: (context, setStateDialog) => AlertDialog(
           title: const Text('Экспорт отчёта в PDF'),
           content: loading
-              ? const SizedBox(height: 80, child: Column(children: [
-                  CircularProgressIndicator(), SizedBox(height: 16),
-                  Text('Генерация отчёта...')]))
-              : Column(mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    const Text('Период отчёта:'), const SizedBox(height: 4),
-                    Text('${DateFormat('dd.MM.yyyy').format(range.start)} — ${DateFormat('dd.MM.yyyy').format(range.end)}',
+              ? const SizedBox(
+                  height: 80,
+                  child: Column(children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 16),
+                    Text('Генерация отчёта...')
+                  ]))
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('Период отчёта:'),
+                    const SizedBox(height: 4),
+                    Text(
+                        '${DateFormat('dd.MM.yyyy').format(range.start)} — ${DateFormat('dd.MM.yyyy').format(range.end)}',
                         style: const TextStyle(fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 12), const Text('Папка сохранения:'),
+                    const SizedBox(height: 12),
+                    const Text('Папка сохранения:'),
                     const SizedBox(height: 4),
                     Text(saveDir ?? 'Downloads (по умолчанию)',
-                        style: TextStyle(fontSize: 12,
-                            color: saveDir != null ? Colors.teal : Colors.grey.shade600))]),
+                        style: TextStyle(
+                            fontSize: 12,
+                            color: saveDir != null
+                                ? Colors.teal
+                                : Colors.grey.shade600))
+                  ]),
           actions: [
-            if (!loading) TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
-            if (!loading) FilledButton(onPressed: () async {
-              final picked = await showDateRangePicker(context: context,
-                  firstDate: DateTime(2020), lastDate: DateTime.now().add(const Duration(days: 1)),
-                  initialDateRange: range);
-              if (picked != null) setStateDialog(() => range = picked);
-            }, child: const Text('Период')),
-            if (!loading) OutlinedButton.icon(onPressed: () async {
-              final dir = await FilePicker.platform.getDirectoryPath();
-              if (dir != null) setStateDialog(() => saveDir = dir);
-            }, icon: const Icon(Icons.folder_open, size: 18), label: const Text('Папка')),
-            if (!loading) FilledButton.icon(onPressed: () async {
-              setStateDialog(() => loading = true);
-              try {
-                final path = await generateAndSavePdf(range.start,
-                    DateTime(range.end.year, range.end.month, range.end.day, 23, 59, 59), dir: saveDir);
-                if (context.mounted) { Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Отчёт сохранён: $path'))); }
-              } catch (e) { if (context.mounted) { setStateDialog(() => loading = false);
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка: $e'))); } }
-            }, icon: const Icon(Icons.picture_as_pdf), label: const Text('Создать PDF')),
+            if (!loading)
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Отмена')),
+            if (!loading)
+              FilledButton(
+                onPressed: () async {
+                  final picked = await showDateRangePicker(
+                      context: context,
+                      firstDate: DateTime(2020),
+                      lastDate:
+                          DateTime.now().add(const Duration(days: 1)),
+                      initialDateRange: range);
+                  if (picked != null) setStateDialog(() => range = picked);
+                },
+                child: const Text('Период'),
+              ),
+            if (!loading)
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final dir =
+                      await FilePicker.platform.getDirectoryPath();
+                  if (dir != null) setStateDialog(() => saveDir = dir);
+                },
+                icon: const Icon(Icons.folder_open, size: 18),
+                label: const Text('Папка'),
+              ),
+            if (!loading)
+              FilledButton.icon(
+                onPressed: () async {
+                  setStateDialog(() => loading = true);
+                  try {
+                    final path = await generateAndSavePdf(
+                        range.start,
+                        DateTime(range.end.year, range.end.month,
+                            range.end.day, 23, 59, 59),
+                        dir: saveDir);
+                    if (context.mounted) {
+                      Navigator.pop(ctx);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('Отчёт сохранён: $path')));
+                    }
+                  } catch (e) {
+                    if (context.mounted) {
+                      setStateDialog(() => loading = false);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('Ошибка: $e')));
+                    }
+                  }
+                },
+                icon: const Icon(Icons.picture_as_pdf),
+                label: const Text('Создать PDF'),
+              ),
           ],
         ),
       ),
     );
   }
 
-  Future<String> generateAndSavePdf(DateTime start, DateTime end, {String? dir}) async {
+  Future<String> generateAndSavePdf(DateTime start, DateTime end,
+      {String? dir}) async {
     final pdfData = await generatePdf(start, end);
     String targetDir = dir ?? '/storage/emulated/0/Download';
-    if (targetDir.startsWith('content://') || targetDir.startsWith('file://')) targetDir = '/storage/emulated/0/Download';
-    if (!(await Directory(targetDir).exists())) targetDir = '/storage/emulated/0/Download';
+    if (targetDir.startsWith('content://') ||
+        targetDir.startsWith('file://')) {
+      targetDir = '/storage/emulated/0/Download';
+    }
+    if (!(await Directory(targetDir).exists())) {
+      targetDir = '/storage/emulated/0/Download';
+    }
     final ts = DateFormat('yyyyMMdd_HHmm').format(DateTime.now());
     await File('$targetDir/otchet_chernova_$ts.pdf').writeAsBytes(pdfData);
     return 'Папка "${targetDir.split('/').lastWhere((s) => s.isNotEmpty, orElse: () => targetDir)}" · otchet_chernova_$ts.pdf';
@@ -996,23 +1028,39 @@ class ExportService {
     final font = await _loadFont();
     final theme = pw.ThemeData.withFont(base: font, bold: font);
 
+    // Настройки пользователя (диапазоны нормы)
+    double minSugar = 4.0, maxSugar = 7.0, calorieGoal = 2500.0;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      minSugar = prefs.getDouble('min_sugar') ?? 4.0;
+      maxSugar = prefs.getDouble('max_sugar') ?? 7.0;
+      calorieGoal = prefs.getDouble('calorie_max') ?? 2500.0;
+    } catch (_) {}
+
     final allSugar = await _db.getSugarRecords();
     final allMeals = await _db.getAllMealEntries();
     final allMed = await _db.getAllMedicationEntries();
     final allFood = await _db.getFoodEntries();
 
-    final sugar = allSugar.where((r) => !r.dateTime.isBefore(start) && !r.dateTime.isAfter(end)).toList()
+    final sugar = allSugar
+        .where((r) => !r.dateTime.isBefore(start) && !r.dateTime.isAfter(end))
+        .toList()
       ..sort((a, b) => a.dateTime.compareTo(b.dateTime));
-    final meals = allMeals.where((m) => !m.dateTime.isBefore(start) && !m.dateTime.isAfter(end)).toList();
-    final medications = allMed.where((m) => !m.dateTime.isBefore(start) && !m.dateTime.isAfter(end)).toList();
-    final foodEntries = allFood.where((e) => !e.dateTime.isBefore(start) && !e.dateTime.isAfter(end)).toList();
+    final meals = allMeals
+        .where((m) => !m.dateTime.isBefore(start) && !m.dateTime.isAfter(end))
+        .toList();
+    final medications = allMed
+        .where((m) => !m.dateTime.isBefore(start) && !m.dateTime.isAfter(end))
+        .toList();
+    final foodEntries = allFood
+        .where((e) => !e.dateTime.isBefore(start) && !e.dateTime.isAfter(end))
+        .toList();
 
-    // Опорные точки периода (для X-оси графиков)
     final periodStart = DateTime(start.year, start.month, start.day);
     final periodEnd = DateTime(end.year, end.month, end.day);
     final daysCount = periodEnd.difference(periodStart).inDays + 1;
     final maxDayOffset = (daysCount - 1).toDouble();
-    
+
     String dateLabel(double x) {
       final d = periodStart.add(Duration(days: x.round()));
       return '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}';
@@ -1021,37 +1069,21 @@ class ExportService {
     final avgSugar = sugar.isNotEmpty
         ? sugar.map((r) => r.value).reduce((a, b) => a + b) / sugar.length
         : 0.0;
+    final minSugarVal = sugar.isNotEmpty
+        ? sugar.map((r) => r.value).reduce((a, b) => a < b ? a : b)
+        : 0.0;
+    final maxSugarVal = sugar.isNotEmpty
+        ? sugar.map((r) => r.value).reduce((a, b) => a > b ? a : b)
+        : 0.0;
+    final inNorm =
+        sugar.where((r) => r.value >= minSugar && r.value <= maxSugar).length;
 
-    double totalCal = 0, totalProt = 0, totalFat = 0, totalCarb = 0;
-    for (final m in meals) { totalCal += m.totalCalories; totalProt += m.totalProteins; totalFat += m.totalFats; totalCarb += m.totalCarbs; }
-    for (final e in foodEntries) { totalCal += e.calories; totalProt += e.proteins; totalFat += e.fats; totalCarb += e.carbs; }
-    final avgCal = daysCount > 0 ? totalCal / daysCount : 0.0;
-    final avgProt = daysCount > 0 ? totalProt / daysCount : 0.0;
-    final avgFat = daysCount > 0 ? totalFat / daysCount : 0.0;
-    final avgCarb = daysCount > 0 ? totalCarb / daysCount : 0.0;
-
-    final medMap = <String, String>{};
-    for (final entry in medications) {
-      for (final item in entry.items) {
-        medMap[item.productName] = (item.dosage != null && item.dosage!.isNotEmpty)
-            ? item.dosage!
-            : '${item.amount} ${item.unit}';
-      }
-    }
-
-    // === Сахар по дням ===
-    final sugarByDay = <DateTime, List<double>>{};
+    // === Сахар по дням: СЫРЫЕ замеры, как в SugarGraph ===
+    final sugarRawSpots = <_Spot>[];
     for (final r in sugar) {
-      final d = DateTime(r.dateTime.year, r.dateTime.month, r.dateTime.day);
-      sugarByDay.putIfAbsent(d, () => []).add(r.value);
-    }
-    final sugarDayKeys = sugarByDay.keys.toList()..sort();
-    final sugarDaySpots = <_Spot>[];
-    for (final d in sugarDayKeys) {
-      final v = sugarByDay[d]!;
-      final avg = v.reduce((a, b) => a + b) / v.length;
-      final x = d.difference(periodStart).inDays.toDouble();
-      sugarDaySpots.add(_Spot(x: x, y: avg, label: '${d.day}.${d.month}'));
+      final x = r.dateTime.difference(periodStart).inMilliseconds /
+          (1000 * 60 * 60 * 24);
+      sugarRawSpots.add(_Spot(x: x, y: r.value, label: ''));
     }
 
     // === Сахар по часам ===
@@ -1064,8 +1096,22 @@ class ExportService {
     final hourlySpots = <_Spot>[];
     for (int h = 0; h < 24; h++) {
       if (hourCounts.containsKey(h)) {
-        hourlySpots.add(_Spot(x: h.toDouble(), y: hourSums[h]! / hourCounts[h]!, label: _hh(h)));
+        hourlySpots.add(_Spot(
+            x: h.toDouble(), y: hourSums[h]! / hourCounts[h]!, label: _hh(h)));
       }
+    }
+
+    // === Сахар по типу замера ===
+    final contextSums = <String, double>{};
+    final contextCounts = <String, int>{};
+    for (final r in sugar) {
+      final c = r.context.isEmpty ? 'other' : r.context;
+      contextSums[c] = (contextSums[c] ?? 0) + r.value;
+      contextCounts[c] = (contextCounts[c] ?? 0) + 1;
+    }
+    final contextAvg = <String, double>{};
+    for (final entry in contextSums.entries) {
+      contextAvg[entry.key] = entry.value / contextCounts[entry.key]!;
     }
 
     // === Калории по дням ===
@@ -1082,37 +1128,50 @@ class ExportService {
     final calorieSpots = <_Spot>[];
     for (final d in calDayKeys) {
       final x = d.difference(periodStart).inDays.toDouble();
-      calorieSpots.add(_Spot(x: x, y: calorieByDay[d]!, label: '${d.day}.${d.month}'));
+      calorieSpots.add(_Spot(x: x, y: calorieByDay[d]!, label: ''));
     }
-
-    // === КБЖУ по дням ===
-    final macroByDay = <DateTime, _Macro>{};
+    final daysWithMeals = calorieByDay.length;
+    final daysWithinGoal =
+        calorieByDay.values.where((v) => v <= calorieGoal).length;
+    final avgCal = daysCount > 0
+        ? calorieByDay.values.fold(0.0, (s, v) => s + v) / daysCount
+        : 0.0;
+    double totalProt = 0, totalFat = 0, totalCarb = 0;
     for (final m in meals) {
-      final d = DateTime(m.dateTime.year, m.dateTime.month, m.dateTime.day);
-      final ex = macroByDay[d] ?? _Macro(0, 0, 0);
-      macroByDay[d] = _Macro(ex.prot + m.totalProteins, ex.fat + m.totalFats, ex.carb + m.totalCarbs);
+      totalProt += m.totalProteins;
+      totalFat += m.totalFats;
+      totalCarb += m.totalCarbs;
     }
     for (final e in foodEntries) {
-      final d = DateTime(e.dateTime.year, e.dateTime.month, e.dateTime.day);
-      final ex = macroByDay[d] ?? _Macro(0, 0, 0);
-      macroByDay[d] = _Macro(ex.prot + e.proteins, ex.fat + e.fats, ex.carb + e.carbs);
+      totalProt += e.proteins;
+      totalFat += e.fats;
+      totalCarb += e.carbs;
     }
-    final macroDayKeys = macroByDay.keys.toList()..sort();
-    final macroSpots = <_MacroSpot>[];
-    for (final d in macroDayKeys) {
-      final m = macroByDay[d]!;
-      final x = d.difference(periodStart).inDays.toDouble();
-      macroSpots.add(_MacroSpot(x: x, prot: m.prot, fat: m.fat, carb: m.carb, label: '${d.day}.${d.month}'));
-    }
+    final avgProt = daysCount > 0 ? totalProt / daysCount : 0.0;
+    final avgFat = daysCount > 0 ? totalFat / daysCount : 0.0;
+    final avgCarb = daysCount > 0 ? totalCarb / daysCount : 0.0;
 
-    final inNorm = sugar.where((r) => r.value >= 4.0 && r.value <= 10.0).length;
-    final aboveNorm = sugar.length - inNorm;
+    final medMap = <String, String>{};
+    for (final entry in medications) {
+      for (final item in entry.items) {
+        medMap[item.productName] =
+            (item.dosage != null && item.dosage!.isNotEmpty)
+                ? item.dosage!
+                : '${item.amount} ${item.unit}';
+      }
+    }
 
     // Дневник
     final diaryEntries = <_Diary>[];
-    for (final r in sugar) diaryEntries.add(_Diary(_DType.sugar, r.dateTime, sugar: r));
-    for (final m in meals) diaryEntries.add(_Diary(_DType.food, m.dateTime, meal: m));
-    for (final e in foodEntries) diaryEntries.add(_Diary(_DType.food, e.dateTime, food: e));
+    for (final r in sugar) {
+      diaryEntries.add(_Diary(_DType.sugar, r.dateTime, sugar: r));
+    }
+    for (final m in meals) {
+      diaryEntries.add(_Diary(_DType.food, m.dateTime, meal: m));
+    }
+    for (final e in foodEntries) {
+      diaryEntries.add(_Diary(_DType.food, e.dateTime, food: e));
+    }
     for (final med in medications) {
       for (final item in med.items) {
         diaryEntries.add(_Diary(_DType.med, med.dateTime, medItem: item));
@@ -1120,96 +1179,511 @@ class ExportService {
     }
     diaryEntries.sort((a, b) => a.dt.compareTo(b.dt));
     final byDay = <String, List<_Diary>>{};
-    for (final e in diaryEntries) byDay.putIfAbsent(DateFormat('yyyy-MM-dd').format(e.dt), () => []).add(e);
+    for (final e in diaryEntries) {
+      byDay.putIfAbsent(DateFormat('yyyy-MM-dd').format(e.dt), () => []).add(e);
+    }
     final dayKeys = byDay.keys.toList()..sort();
 
     // ==================== СТРАНИЦА 1: Сводка + Графики сахара ====================
-    pdf.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4, margin: const pw.EdgeInsets.all(20), theme: theme,
-      footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}', style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.right),
-      build: (context) => [
-        pw.Text('Отчёт Чернова Сергея Витальевича', style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
-        pw.SizedBox(height: 4),
-        pw.Text('Дата формирования: ${DateFormat('dd.MM.yyyy HH:mm').format(DateTime.now())}'),
-        pw.Text('Период: ${DateFormat('dd.MM.yyyy').format(start)} — ${DateFormat('dd.MM.yyyy').format(end)} ($daysCount дн.)'),
-        pw.SizedBox(height: 10), pw.Divider(), pw.SizedBox(height: 10),
-
-        pw.Container(padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          decoration: pw.BoxDecoration(color: PdfColors.green100, borderRadius: pw.BorderRadius.circular(4)),
-          child: pw.Text('✅ Версия 3.0: исправлены пропадающие столбцы и наложение КБЖУ',
-            style: pw.TextStyle(fontSize: 9, color: PdfColors.green800))),
-        pw.SizedBox(height: 10),
-
-        pw.Text('Сводка', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)), pw.SizedBox(height: 6),
-        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
-          _statBox('Средний сахар', '${avgSugar.toStringAsFixed(1)} ммоль/л'),
-          _statBox('Ккал/день', '${avgCal.round()}'),
-          _statBox('Белки/день', '${avgProt.toStringAsFixed(1)} г'),
-          _statBox('Жиры/день', '${avgFat.toStringAsFixed(1)} г'),
-          _statBox('Углеводы/день', '${avgCarb.toStringAsFixed(1)} г'),
-        ]),
-        pw.SizedBox(height: 10),
-        if (medMap.isNotEmpty) ...[
-          pw.Text('Принимаемые лекарства:', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold)),
-          pw.Text(medMap.entries.map((e) => '${e.key} ${e.value}').join('; '), style: const pw.TextStyle(fontSize: 10)),
-        ],
-        pw.SizedBox(height: 14),
-
-        if (sugarDaySpots.isNotEmpty) ...[
-          pw.Text('График уровня сахара (среднее по дням)', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-          _lineChart(sugarDaySpots, 4.0, 10.0, PdfColors.blue700,
-            minX: 0, maxX: maxDayOffset, xLabelFormatter: dateLabel),
-          pw.SizedBox(height: 14),
-        ],
-
-        if (hourlySpots.isNotEmpty) ...[
-          pw.Text('Сахар по часам суток (среднее за период)', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-          _lineChart(hourlySpots, 4.0, 10.0, PdfColors.purple700,
-            minX: 0, maxX: 24,
-            xLabelFormatter: (x) => '${x.round().toString().padLeft(2, '0')}',
-            xLabelCount: 7),
-          pw.SizedBox(height: 14),
-        ],
-
-        if (sugar.isNotEmpty) ...[
-          pw.Text('Распределение измерений', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-          _normDistributionChart(sugar.length, inNorm, aboveNorm),
-        ],
-      ]));
+    pdf.addPage(pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(20),
+        theme: theme,
+        footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}',
+            style: const pw.TextStyle(fontSize: 8),
+            textAlign: pw.TextAlign.right),
+        build: (context) => [
+              pw.Text('Отчёт Чернова Сергея Витальевича',
+                  style:
+                      pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+              pw.SizedBox(height: 4),
+              pw.Text(
+                  'Дата формирования: ${DateFormat('dd.MM.yyyy HH:mm').format(DateTime.now())}'),
+              pw.Text(
+                  'Период: ${DateFormat('dd.MM.yyyy').format(start)} — ${DateFormat('dd.MM.yyyy').format(end)} ($daysCount дн.)'),
+              pw.SizedBox(height: 10),
+              pw.Divider(),
+              pw.SizedBox(height: 10),
+              pw.Text('Сахар',
+                  style:
+                      pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+              pw.SizedBox(height: 6),
+              _sugarStatsCard(avgSugar, minSugarVal, maxSugarVal, inNorm,
+                  sugar.length, minSugar, maxSugar),
+              pw.SizedBox(height: 10),
+              if (medMap.isNotEmpty) ...[
+                pw.Text('Принимаемые лекарства:',
+                    style: pw.TextStyle(
+                        fontSize: 11, fontWeight: pw.FontWeight.bold)),
+                pw.Text(medMap.entries.map((e) => '${e.key} ${e.value}').join('; '),
+                    style: const pw.TextStyle(fontSize: 10)),
+              ],
+              pw.SizedBox(height: 14),
+              if (sugarRawSpots.isNotEmpty) ...[
+                pw.Text('График уровня сахара',
+                    style: pw.TextStyle(
+                        fontSize: 13, fontWeight: pw.FontWeight.bold)),
+                _chart(
+                    spots: sugarRawSpots,
+                    minX: 0,
+                    maxX: maxDayOffset,
+                    normMin: minSugar,
+                    normMax: maxSugar,
+                    lineColor: PdfColors.teal700,
+                    coloredDots: true,
+                    font: font,
+                    xFmt: dateLabel),
+                pw.SizedBox(height: 14),
+              ],
+              if (hourlySpots.isNotEmpty) ...[
+                pw.Text('Сахар по часам суток',
+                    style: pw.TextStyle(
+                        fontSize: 13, fontWeight: pw.FontWeight.bold)),
+                _chart(
+                    spots: hourlySpots,
+                    minX: 0,
+                    maxX: 23,
+                    normMin: minSugar,
+                    normMax: maxSugar,
+                    lineColor: PdfColors.purple700,
+                    areaColor: PdfColors.purple100,
+                    coloredDots: true,
+                    font: font,
+                    xFmt: (x) =>
+                        '${x.round().toString().padLeft(2, '0')}:00',
+                    xCount: 7),
+                pw.SizedBox(height: 14),
+              ],
+              if (contextAvg.isNotEmpty) ...[
+                pw.Text('Сахар по типу замера',
+                    style: pw.TextStyle(
+                        fontSize: 13, fontWeight: pw.FontWeight.bold)),
+                _contextBarChart(contextAvg, contextCounts, font),
+              ],
+            ]));
 
     // ==================== СТРАНИЦА 2: Питание ====================
-    pdf.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4, margin: const pw.EdgeInsets.all(20), theme: theme,
-      footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}', style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.right),
-      build: (context) => [
-        pw.Text('Питание', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)), pw.SizedBox(height: 8),
-
-        if (calorieSpots.isNotEmpty) ...[
-          pw.Text('Калории по дням', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-          _barChartWithGoal(calorieSpots, avgCal, PdfColors.orange700,
-            minX: 0, maxX: maxDayOffset, xLabelFormatter: dateLabel),
-          pw.SizedBox(height: 14),
-        ],
-
-        if (macroSpots.isNotEmpty) ...[
-          pw.Text('КБЖУ по дням', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-          _stackedBarChart(macroSpots,
-            minX: 0, maxX: maxDayOffset, xLabelFormatter: dateLabel),
-        ],
-      ]));
+    pdf.addPage(pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(20),
+        theme: theme,
+        footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}',
+            style: const pw.TextStyle(fontSize: 8),
+            textAlign: pw.TextAlign.right),
+        build: (context) => [
+              pw.Text('Питание',
+                  style:
+                      pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+              pw.SizedBox(height: 8),
+              _nutritionStatsCard(avgCal, avgProt, avgFat, avgCarb,
+                  daysWithMeals, daysWithinGoal, calorieGoal),
+              pw.SizedBox(height: 14),
+              if (calorieSpots.isNotEmpty) ...[
+                pw.Text('Калории по дням',
+                    style: pw.TextStyle(
+                        fontSize: 13, fontWeight: pw.FontWeight.bold)),
+                _chart(
+                    spots: calorieSpots,
+                    minX: 0,
+                    maxX: maxDayOffset,
+                    lineColor: PdfColors.orange700,
+                    areaColor: PdfColors.orange100,
+                    font: font,
+                    xFmt: dateLabel),
+              ],
+            ]));
 
     // ==================== СТРАНИЦЫ 3+: Дневник ====================
-    pdf.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4, margin: const pw.EdgeInsets.all(20), theme: theme,
-      footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}', style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.right),
-      build: (context) => [
-        pw.Text('Дневник', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)), pw.SizedBox(height: 8),
-        if (dayKeys.isEmpty) pw.Text('Нет записей за выбранный период')
-        else ...dayKeys.expand((key) => _buildDay(byDay[key]!, key)),
-      ]));
+    pdf.addPage(pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(20),
+        theme: theme,
+        footer: (ctx) => pw.Text('Стр. ${ctx.pageNumber}',
+            style: const pw.TextStyle(fontSize: 8),
+            textAlign: pw.TextAlign.right),
+        build: (context) => [
+              pw.Text('Дневник',
+                  style:
+                      pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+              pw.SizedBox(height: 8),
+              if (dayKeys.isEmpty)
+                pw.Text('Нет записей за выбранный период')
+              else
+                ...dayKeys.expand((key) => _buildDay(byDay[key]!, key)),
+            ]));
 
     return pdf.save();
   }
 
-  // ===================== HELPERS: ОСИ КООРДИНАТ =====================
+  // ===================== ОБЩИЙ ЛИНЕЙНЫЙ ГРАФИК =====================
+  pw.Widget _chart({
+    required List<_Spot> spots,
+    required double minX,
+    required double maxX,
+    double? normMin,
+    double? normMax,
+    required PdfColor lineColor,
+    PdfColor? areaColor,
+    bool coloredDots = false,
+    required pw.Font font,
+    required String Function(double) xFmt,
+    int xCount = 6,
+  }) {
+    if (spots.isEmpty) return pw.SizedBox.shrink();
+    final ys = spots.map((s) => s.y).toList();
+    double minY = ys.reduce(math.min), maxY = ys.reduce(math.max);
+    if (normMin != null && normMin < minY) minY = normMin;
+    if (normMax != null && normMax > maxY) maxY = normMax;
+    final pad = ((maxY - minY).abs() < 1 ? 1.0 : (maxY - minY) * 0.15);
+    minY = math.max(0, minY - pad);
+    maxY += pad;
+    final yRange = (maxY - minY) <= 0 ? 1.0 : (maxY - minY);
+    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
+    const chartH = 180.0, chartW = 520.0;
+    final (xFractions, xLabels) = _buildAxisLabels(minX, maxX, xCount, xFmt);
 
+    return pw.SizedBox(
+      height: chartH + 22,
+      child: pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+        pw.SizedBox(
+          width: 35,
+          height: chartH,
+          child: pw.Column(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              for (int i = 5; i >= 0; i--)
+                pw.Text((minY + yRange * i / 5).toStringAsFixed(1),
+                    style: const pw.TextStyle(fontSize: 8))
+            ],
+          ),
+        ),
+        pw.SizedBox(
+          width: chartW,
+          child: pw.Column(children: [
+            pw.SizedBox(
+              width: chartW,
+              height: chartH,
+              child: pw.CustomPaint(
+                size: const PdfPoint(chartW, chartH),
+                painter: (canvas, size) {
+                  final left = 5.0, right = size.x - 5;
+                  final bottom = 5.0, top = size.y - 5;
+                  final cw = right - left, ch = top - bottom;
+                  double py(double v) => bottom + (v - minY) / yRange * ch;
+                  double px(double x) =>
+                      left + ((x - minX) / xSpan).clamp(0.0, 1.0) * cw;
+
+                  // Белый фон
+                  canvas.setFillColor(PdfColors.white);
+                  canvas.setStrokeColor(PdfColors.white);
+                  canvas.setLineWidth(0);
+                  canvas.drawRect(left, bottom, cw, ch);
+
+                  // Зона нормы
+                  if (normMin != null && normMax != null) {
+                    canvas.setFillColor(PdfColors.green100);
+                    canvas.setStrokeColor(PdfColors.green100);
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(
+                        left, py(normMin), cw, py(normMax) - py(normMin));
+                  }
+
+                  // Горизонтальная сетка
+                  canvas.setStrokeColor(PdfColors.grey300);
+                  canvas.setLineWidth(0.3);
+                  for (int i = 0; i <= 5; i++) {
+                    final y = py(minY + yRange * i / 5);
+                    canvas.drawLine(left, y, right, y);
+                  }
+
+                  // Рамка (только линии, без заполнения!)
+                  canvas.setStrokeColor(PdfColors.grey400);
+                  canvas.setLineWidth(0.5);
+                  canvas.drawLine(left, bottom, right, bottom);
+                  canvas.drawLine(left, top, right, top);
+                  canvas.drawLine(left, bottom, left, top);
+                  canvas.drawLine(right, bottom, right, top);
+
+                  // Область под линией
+                  if (areaColor != null && spots.length > 1) {
+                    canvas.setFillColor(areaColor);
+                    canvas.setStrokeColor(areaColor);
+                    canvas.setLineWidth(0);
+                    canvas.moveTo(px(spots.first.x), bottom);
+                    for (final s in spots) {
+                      canvas.lineTo(px(s.x), py(s.y));
+                    }
+                    canvas.lineTo(px(spots.last.x), bottom);
+                    canvas.closePath();
+                    canvas.fillPath();
+                  }
+
+                  // Линия данных
+                  if (spots.length > 1) {
+                    canvas.setStrokeColor(lineColor);
+                    canvas.setLineWidth(2.0);
+                    canvas.moveTo(px(spots.first.x), py(spots.first.y));
+                    for (final s in spots.skip(1)) {
+                      canvas.lineTo(px(s.x), py(s.y));
+                    }
+                    canvas.strokePath();
+                  }
+
+                  // Точки
+                  for (final s in spots) {
+                    final ok = normMin == null ||
+                        normMax == null ||
+                        (s.y >= normMin && s.y <= normMax);
+                    final c =
+                        !coloredDots ? lineColor : (ok ? PdfColors.green700 : PdfColors.red700);
+                    canvas.setFillColor(c);
+                    canvas.setStrokeColor(c);
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(px(s.x) - 2, py(s.y) - 2, 4, 4);
+                  }
+                },
+              ),
+            ),
+            pw.SizedBox(height: 2),
+            _renderXAxisLabels(xFractions, xLabels, chartW),
+          ]),
+        ),
+      ]),
+    );
+  }
+
+  // ===================== СТОЛБЧАТАЯ: САХАР ПО ТИПУ ЗАМЕРА =====================
+  static const List<({String key, String label, PdfColor color})> _contextMeta = [
+    (key: 'fasting', label: 'Натощак', color: PdfColors.blue700),
+    (key: 'before_meal', label: 'До еды', color: PdfColors.green700),
+    (key: 'after_meal', label: 'После еды', color: PdfColors.orange700),
+    (key: 'bedtime', label: 'Перед сном', color: PdfColors.purple700),
+    (key: 'other', label: 'Другое', color: PdfColors.grey700),
+  ];
+
+  pw.Widget _contextBarChart(
+      Map<String, double> contextAvg, Map<String, int> contextCounts, pw.Font font) {
+    final present =
+        _contextMeta.where((m) => contextAvg.containsKey(m.key)).toList();
+    if (present.isEmpty) return pw.SizedBox.shrink();
+
+    final maxYValue =
+        present.map((m) => contextAvg[m.key]!).reduce((a, b) => a > b ? a : b);
+    final chartMaxY = math.max(maxYValue * 1.3, 8.0);
+    const chartH = 200.0, chartW = 520.0;
+
+    return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+      pw.Text('Среднее значение сахара в зависимости от контекста измерения',
+          style: pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
+      pw.SizedBox(height: 8),
+      pw.SizedBox(
+        height: chartH + 26,
+        child: pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+          pw.SizedBox(
+            width: 35,
+            height: chartH,
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                for (int i = 5; i >= 0; i--)
+                  pw.Text((chartMaxY * i / 5).toStringAsFixed(1),
+                      style: const pw.TextStyle(fontSize: 8))
+              ],
+            ),
+          ),
+          pw.SizedBox(
+            width: chartW,
+            child: pw.Column(children: [
+              pw.SizedBox(
+                width: chartW,
+                height: chartH,
+                child: pw.CustomPaint(
+                  size: const PdfPoint(chartW, chartH),
+                  painter: (canvas, size) {
+                    final left = 5.0, right = size.x - 5;
+                    final bottom = 5.0, top = size.y - 5;
+                    final cw = right - left, ch = top - bottom;
+                    double py(double v) => bottom + v / chartMaxY * ch;
+                    final slotW = cw / present.length;
+                    final barW = math.min(60.0, slotW * 0.55);
+
+                    // Белый фон
+                    canvas.setFillColor(PdfColors.white);
+                    canvas.setStrokeColor(PdfColors.white);
+                    canvas.setLineWidth(0);
+                    canvas.drawRect(left, bottom, cw, ch);
+
+                    // Сетка
+                    canvas.setStrokeColor(PdfColors.grey300);
+                    canvas.setLineWidth(0.3);
+                    for (int i = 0; i <= 5; i++) {
+                      final y = py(chartMaxY * i / 5);
+                      canvas.drawLine(left, y, right, y);
+                    }
+
+                    // Рамка линиями
+                    canvas.setStrokeColor(PdfColors.grey400);
+                    canvas.setLineWidth(0.5);
+                    canvas.drawLine(left, bottom, right, bottom);
+                    canvas.drawLine(left, top, right, top);
+                    canvas.drawLine(left, bottom, left, top);
+                    canvas.drawLine(right, bottom, right, top);
+
+                    // Столбцы + подписи
+                    for (int i = 0; i < present.length; i++) {
+                      final meta = present[i];
+                      final avg = contextAvg[meta.key]!;
+                      final count = contextCounts[meta.key]!;
+                      final cx = left + slotW * i + slotW / 2;
+                      final barTop = py(avg);
+                      final h = barTop - bottom; // ПОЛОЖИТЕЛЬНАЯ высота
+                      if (h > 0) {
+                        canvas.setFillColor(meta.color);
+                        canvas.setStrokeColor(meta.color);
+                        canvas.setLineWidth(0);
+                        canvas.drawRect(cx - barW / 2, bottom, barW, h);
+                      }
+                      // Значение над столбцом (отключено из-за несовместимости типов в pdf 3.11.3)
+                      // canvas.drawString(font.font!, 9, avg.toStringAsFixed(1), cx - 15, barTop + 3);
+                      // canvas.drawString(font.font!, 7, 'n=$count', cx - 12, barTop + 15);
+                    }
+                  },
+                ),
+              ),
+              // Подписи контекстов
+              pw.SizedBox(
+                height: 16,
+                child: pw.Row(children: [
+                  for (final m in present)
+                    pw.Expanded(
+                      child: pw.Center(
+                        child: pw.Text(m.label,
+                            style: pw.TextStyle(
+                                fontSize: 9,
+                                fontWeight: pw.FontWeight.bold,
+                                color: m.color)),
+                      ),
+                    ),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+      pw.SizedBox(height: 6),
+      pw.Wrap(
+          spacing: 14,
+          runSpacing: 4,
+          children: present
+              .map((m) =>
+                  pw.Row(mainAxisSize: pw.MainAxisSize.min, children: [
+                    pw.Container(
+                        width: 10,
+                        height: 10,
+                        color: m.color,
+                        margin: const pw.EdgeInsets.only(right: 4)),
+                    pw.Text(m.label, style: const pw.TextStyle(fontSize: 9)),
+                  ]))
+              .toList()),
+    ]);
+  }
+
+  // ===================== КАРТОЧКИ =====================
+  pw.Widget _sugarStatsCard(double avg, double min, double max, int inNorm,
+      int total, double minRange, double maxRange) {
+    final normalPercent = total > 0 ? (inNorm / total * 100).round() : 0;
+    final avgColor = avg < minRange
+        ? PdfColors.blue700
+        : (avg > maxRange ? PdfColors.red700 : PdfColors.green700);
+    return pw.Container(
+      padding: const pw.EdgeInsets.all(12),
+      decoration: pw.BoxDecoration(
+          border: pw.Border.all(color: PdfColors.grey300),
+          borderRadius: pw.BorderRadius.circular(4)),
+      child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+          pw.Text('Среднее',
+              style: pw.TextStyle(fontSize: 9, color: PdfColors.grey700)),
+          pw.Text(avg.toStringAsFixed(1),
+              style: pw.TextStyle(
+                  fontSize: 16, fontWeight: pw.FontWeight.bold, color: avgColor)),
+        ]),
+        pw.SizedBox(height: 8),
+        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceAround, children: [
+          _statColumn('Мин', min.toStringAsFixed(1), PdfColors.blue700),
+          _statColumn('Макс', max.toStringAsFixed(1), PdfColors.orange700),
+          _statColumn('В норме', '$normalPercent%', PdfColors.green700),
+        ]),
+        pw.SizedBox(height: 6),
+        pw.Text(
+            '$inNorm из $total измерений в диапазоне ${minRange.toStringAsFixed(1)}–${maxRange.toStringAsFixed(1)}',
+            style: pw.TextStyle(fontSize: 8, color: PdfColors.grey600)),
+      ]),
+    );
+  }
+
+  pw.Widget _nutritionStatsCard(double avgCal, double avgProt, double avgFat,
+      double avgCarb, int daysWithMeals, int daysWithinGoal, double calorieGoal) {
+    final goalPercent =
+        daysWithMeals > 0 ? (daysWithinGoal / daysWithMeals * 100).round() : 0;
+    return pw.Container(
+      padding: const pw.EdgeInsets.all(12),
+      decoration: pw.BoxDecoration(
+          border: pw.Border.all(color: PdfColors.grey300),
+          borderRadius: pw.BorderRadius.circular(4)),
+      child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+          pw.Text('Среднее в день',
+              style: pw.TextStyle(fontSize: 9, color: PdfColors.grey700)),
+          pw.Text('${avgCal.round()}',
+              style: pw.TextStyle(
+                  fontSize: 16,
+                  fontWeight: pw.FontWeight.bold,
+                  color: PdfColors.orange700)),
+        ]),
+        pw.SizedBox(height: 8),
+        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceAround, children: [
+          _statColumn('Белки', avgProt.toStringAsFixed(1), PdfColors.red700),
+          _statColumn('Жиры', avgFat.toStringAsFixed(1), PdfColors.blue700),
+          _statColumn('Углеводы', avgCarb.toStringAsFixed(1), PdfColors.brown700),
+        ]),
+        pw.SizedBox(height: 8),
+        pw.Divider(),
+        pw.SizedBox(height: 6),
+        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+          pw.Text('Дней с записями',
+              style: pw.TextStyle(fontSize: 9, color: PdfColors.grey700)),
+          pw.Text('$daysWithMeals',
+              style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
+        ]),
+        pw.SizedBox(height: 4),
+        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+          pw.Text('Дней в цели (${calorieGoal.round()} ккал)',
+              style: pw.TextStyle(fontSize: 9, color: PdfColors.grey700)),
+          pw.Text('$goalPercent%',
+              style: pw.TextStyle(
+                  fontSize: 10,
+                  fontWeight: pw.FontWeight.bold,
+                  color: goalPercent >= 70
+                      ? PdfColors.green700
+                      : PdfColors.orange700)),
+        ]),
+      ]),
+    );
+  }
+
+  pw.Widget _statColumn(String label, String value, PdfColor color) => pw.Column(
+      mainAxisSize: pw.MainAxisSize.min,
+      children: [
+        pw.Text(label,
+            style: pw.TextStyle(fontSize: 8, color: PdfColors.grey600)),
+        pw.SizedBox(height: 2),
+        pw.Text(value,
+            style: pw.TextStyle(
+                fontSize: 12, fontWeight: pw.FontWeight.bold, color: color)),
+      ]);
+
+  // ===================== ОСИ =====================
   (List<double>, List<String>) _buildAxisLabels(
       double minX, double maxX, int count, String Function(double) formatter) {
     final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
@@ -1223,9 +1697,11 @@ class ExportService {
     return (fractions, labels);
   }
 
-  pw.Widget _renderXAxisLabels(List<double> fractions, List<String> labels, double chartW) {
+  pw.Widget _renderXAxisLabels(
+      List<double> fractions, List<String> labels, double chartW) {
     return pw.SizedBox(
-      width: chartW, height: 16,
+      width: chartW,
+      height: 16,
       child: pw.Stack(children: [
         for (int i = 0; i < labels.length; i++)
           pw.Positioned(
@@ -1252,476 +1728,217 @@ class ExportService {
     );
   }
 
-  // ===================== LINE CHART =====================
-  pw.Widget _lineChart(
-    List<_Spot> spots,
-    double normMin,
-    double normMax,
-    PdfColor color, {
-    required double minX,
-    required double maxX,
-    required String Function(double x) xLabelFormatter,
-    int xLabelCount = 6,
-  }) {
-    if (spots.isEmpty) return pw.SizedBox.shrink();
-
-    final ys = spots.map((s) => s.y).toList();
-    double minY = ys.reduce(math.min), maxY = ys.reduce(math.max);
-    if (normMax > maxY) maxY = normMax;
-    if (normMin < minY) minY = normMin;
-    final pad = ((maxY - minY) < 2 ? 2.0 : (maxY - minY) * 0.15);
-    minY = math.max(0, minY - pad);
-    maxY += pad;
-    final yRange = (maxY - minY) <= 0 ? 1.0 : (maxY - minY);
-    final yLabels = <String>[for (int i = 5; i >= 0; i--) (minY + yRange * i / 5).toStringAsFixed(1)];
-
-    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
-    final (xFractions, xLabels) = _buildAxisLabels(minX, maxX, xLabelCount, xLabelFormatter);
-
-    const chartH = 180.0;
-    const chartW = 520.0;
-
-    return pw.SizedBox(
-      height: chartH + 22,
-      child: pw.Row(
-        crossAxisAlignment: pw.CrossAxisAlignment.start,
-        children: [
-          pw.SizedBox(
-            width: 35, height: chartH,
-            child: pw.Column(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-              children: yLabels.map((l) => pw.Text(l, style: const pw.TextStyle(fontSize: 8))).toList(),
-            ),
-          ),
-          pw.SizedBox(
-            width: chartW,
-            child: pw.Column(children: [
-              pw.SizedBox(
-                width: chartW, height: chartH,
-                child: pw.CustomPaint(
-                  size: const PdfPoint(chartW, chartH),
-                  painter: (PdfGraphics canvas, PdfPoint size) {
-                    final left = 5.0, right = size.x - 5, bottom = 5.0, top = size.y - 5;
-                    final cw = right - left, ch = top - bottom;
-                    double py(double v) => bottom + (v - minY) / yRange * ch;
-                    double px(double x) => xSpan <= 0
-                        ? (left + right) / 2
-                        : left + ((x - minX) / xSpan).clamp(0.0, 1.0) * cw;
-
-                    // Белый фон
-                    canvas.setFillColor(PdfColors.white);
-                    canvas.setStrokeColor(PdfColors.white);
-                    canvas.setLineWidth(0);
-                    canvas.drawRect(left, bottom, cw, ch);
-
-                    // Зона нормы
-                    canvas.setFillColor(PdfColors.green100);
-                    canvas.setStrokeColor(PdfColors.green100);
-                    canvas.setLineWidth(0);
-                    canvas.drawRect(left, py(normMin), cw, py(normMax) - py(normMin));
-
-                    // Сетка
-                    canvas.setStrokeColor(PdfColors.grey300);
-                    canvas.setLineWidth(0.3);
-                    for (int i = 0; i <= 5; i++) {
-                      final y = py(minY + yRange * i / 5);
-                      canvas.drawLine(left, y, right, y);
-                    }
-
-                    // Рамка
-                    canvas.setStrokeColor(PdfColors.grey400);
-                    canvas.setLineWidth(0.5);
-                    canvas.drawLine(left, bottom, right, bottom);
-                    canvas.drawLine(left, top, right, top);
-                    canvas.drawLine(left, bottom, left, top);
-                    canvas.drawLine(right, bottom, right, top);
-
-                    // Линия данных
-                    if (spots.length > 1) {
-                      canvas.setStrokeColor(color);
-                      canvas.setLineWidth(2.0);
-                      canvas.moveTo(px(spots[0].x), py(spots[0].y));
-                      for (final s in spots.skip(1)) {
-                        canvas.lineTo(px(s.x), py(s.y));
-                      }
-                      canvas.strokePath();
-                    }
-
-                    // Точки
-                    canvas.setFillColor(color);
-                    canvas.setStrokeColor(color);
-                    canvas.setLineWidth(0);
-                    for (final s in spots) {
-                      final x = px(s.x), y = py(s.y);
-                      canvas.drawRect(x - 2, y - 2, 4, 4);
-                    }
-                  },
-                ),
-              ),
-              pw.SizedBox(height: 2),
-              _renderXAxisLabels(xFractions, xLabels, chartW),
-            ]),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ===================== BAR CHART =====================
-  pw.Widget _barChartWithGoal(
-    List<_Spot> spots,
-    double goal,
-    PdfColor color, {
-    required double minX,
-    required double maxX,
-    required String Function(double x) xLabelFormatter,
-    int xLabelCount = 6,
-  }) {
-    if (spots.isEmpty) return pw.SizedBox.shrink();
-
-    final ys = spots.map((s) => s.y).toList();
-    double maxY = ys.reduce(math.max);
-    if (goal > maxY) maxY = goal;
-    maxY *= 1.15;
-    if (maxY <= 0) maxY = 1.0;
-    final yRange = maxY;
-    final yLabels = <String>[for (int i = 5; i >= 0; i--) (yRange * i / 5).round().toString()];
-
-    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
-    final (xFractions, xLabels) = _buildAxisLabels(minX, maxX, xLabelCount, xLabelFormatter);
-
-    double minGap = double.infinity;
-    for (int i = 1; i < spots.length; i++) {
-      minGap = math.min(minGap, spots[i].x - spots[i - 1].x);
-    }
-    if (!minGap.isFinite || minGap <= 0) minGap = xSpan;
-
-    const chartH = 180.0;
-    const chartW = 520.0;
-
-    return pw.SizedBox(
-      height: chartH + 50,
-      child: pw.Column(children: [
-        pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-          pw.SizedBox(
-            width: 35, height: chartH,
-            child: pw.Column(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-              children: yLabels.map((l) => pw.Text(l, style: const pw.TextStyle(fontSize: 8))).toList(),
-            ),
-          ),
-          pw.SizedBox(
-            width: chartW, height: chartH,
-            child: pw.CustomPaint(
-              size: const PdfPoint(chartW, chartH),
-              painter: (PdfGraphics canvas, PdfPoint size) {
-                final left = 5.0, right = size.x - 5, bottom = 5.0, top = size.y - 5;
-                final cw = right - left, ch = top - bottom;
-                double py(double v) => bottom + v / yRange * ch;
-                double px(double x) => xSpan <= 0
-                    ? (left + right) / 2
-                    : left + ((x - minX) / xSpan).clamp(0.0, 1.0) * cw;
-
-                final rawBw = (minGap / xSpan) * cw * 0.7;
-                final barW = math.max(1.0, math.min(rawBw, cw * 0.15));
-
-                // Белый фон
-                canvas.setFillColor(PdfColors.white);
-                canvas.setStrokeColor(PdfColors.white);
-                canvas.setLineWidth(0);
-                canvas.drawRect(left, bottom, cw, ch);
-
-                // Сетка
-                canvas.setStrokeColor(PdfColors.grey300);
-                canvas.setLineWidth(0.3);
-                for (int i = 0; i <= 5; i++) {
-                  final y = py(yRange * i / 5);
-                  canvas.drawLine(left, y, right, y);
-                }
-
-                // Рамка
-                canvas.setStrokeColor(PdfColors.grey400);
-                canvas.setLineWidth(0.5);
-                canvas.drawLine(left, bottom, right, bottom);
-                canvas.drawLine(left, top, right, top);
-                canvas.drawLine(left, bottom, left, top);
-                canvas.drawLine(right, bottom, right, top);
-
-                // Столбцы
-                for (final s in spots) {
-                  final cx = px(s.x);
-                  final barTop = py(s.y);
-                  if (barTop > bottom) {
-                    canvas.setFillColor(color);
-                    canvas.setStrokeColor(color); // КРИТИЧНО ДЛЯ ОТРИСОВКИ
-                    canvas.setLineWidth(0);
-                    canvas.drawRect(cx - barW / 2, bottom, barW, barTop - bottom);
-                  }
-                }
-
-                // Пунктирная линия среднего
-                canvas.setStrokeColor(PdfColors.red400);
-                canvas.setLineWidth(1.0);
-                final gy = py(goal);
-                for (double x = left; x < right; x += 8) {
-                  canvas.drawLine(x, gy, math.min(x + 4, right), gy);
-                }
-              },
-            ),
-          ),
-        ]),
-        pw.SizedBox(height: 2),
-        pw.SizedBox(
-          width: chartW + 35,
-          child: pw.Text('ср. ${goal.round()} ккал',
-            textAlign: pw.TextAlign.right,
-            style: pw.TextStyle(fontSize: 8, color: PdfColors.red400)),
-        ),
-        pw.SizedBox(height: 2),
-        pw.Row(children: [
-          pw.SizedBox(width: 35, height: 16),
-          _renderXAxisLabels(xFractions, xLabels, chartW),
-        ]),
-      ]),
-    );
-  }
-
-  // ===================== STACKED BAR (КБЖУ) =====================
-  pw.Widget _stackedBarChart(
-    List<_MacroSpot> spots, {
-    required double minX,
-    required double maxX,
-    required String Function(double x) xLabelFormatter,
-    int xLabelCount = 6,
-  }) {
-    if (spots.isEmpty) return pw.SizedBox.shrink();
-
-    final totals = spots.map((s) => s.prot + s.fat + s.carb).toList();
-    double maxY = totals.reduce(math.max) * 1.15;
-    if (maxY <= 0) maxY = 1.0;
-    final yRange = maxY;
-    final yLabels = <String>[for (int i = 5; i >= 0; i--) (yRange * i / 5).round().toString()];
-
-    final xSpan = (maxX - minX) <= 0 ? 1.0 : (maxX - minX);
-    final (xFractions, xLabels) = _buildAxisLabels(minX, maxX, xLabelCount, xLabelFormatter);
-
-    double minGap = double.infinity;
-    for (int i = 1; i < spots.length; i++) {
-      minGap = math.min(minGap, spots[i].x - spots[i - 1].x);
-    }
-    if (!minGap.isFinite || minGap <= 0) minGap = xSpan;
-
-    const chartH = 180.0;
-    const chartW = 520.0;
-
-    return pw.SizedBox(
-      height: chartH + 50,
-      child: pw.Column(children: [
-        pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-          pw.SizedBox(
-            width: 35, height: chartH,
-            child: pw.Column(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-              children: yLabels.map((l) => pw.Text(l, style: const pw.TextStyle(fontSize: 8))).toList(),
-            ),
-          ),
-          pw.SizedBox(
-            width: chartW, height: chartH,
-            child: pw.CustomPaint(
-              size: const PdfPoint(chartW, chartH),
-              painter: (PdfGraphics canvas, PdfPoint size) {
-                final left = 5.0, right = size.x - 5, bottom = 5.0, top = size.y - 5;
-                final cw = right - left, ch = top - bottom;
-                double py(double v) => bottom + v / yRange * ch;
-                double px(double x) => xSpan <= 0
-                    ? (left + right) / 2
-                    : left + ((x - minX) / xSpan).clamp(0.0, 1.0) * cw;
-
-                final rawBw = (minGap / xSpan) * cw * 0.7;
-                final barW = math.max(1.0, math.min(rawBw, cw * 0.15));
-
-                // Белый фон
-                canvas.setFillColor(PdfColors.white);
-                canvas.setStrokeColor(PdfColors.white);
-                canvas.setLineWidth(0);
-                canvas.drawRect(left, bottom, cw, ch);
-
-                // Сетка
-                canvas.setStrokeColor(PdfColors.grey300);
-                canvas.setLineWidth(0.3);
-                for (int i = 0; i <= 5; i++) {
-                  final y = py(yRange * i / 5);
-                  canvas.drawLine(left, y, right, y);
-                }
-
-                // Рамка
-                canvas.setStrokeColor(PdfColors.grey400);
-                canvas.setLineWidth(0.5);
-                canvas.drawLine(left, bottom, right, bottom);
-                canvas.drawLine(left, top, right, top);
-                canvas.drawLine(left, bottom, left, top);
-                canvas.drawLine(right, bottom, right, top);
-
-                // Столбцы: снизу вверх Белки → Жиры → Углеводы
-                for (final s in spots) {
-                  final cx = px(s.x);
-                  var y = bottom;
-                  final pH = s.prot / yRange * ch;
-                  final fH = s.fat / yRange * ch;
-                  final cH = s.carb / yRange * ch;
-                  
-                  if (pH > 0) {
-                    canvas.setFillColor(PdfColors.red400);
-                    canvas.setStrokeColor(PdfColors.red400); // КРИТИЧНО
-                    canvas.setLineWidth(0);
-                    canvas.drawRect(cx - barW / 2, y, barW, pH);
-                  }
-                  y += pH;
-                  if (fH > 0) {
-                    canvas.setFillColor(PdfColors.blue700);
-                    canvas.setStrokeColor(PdfColors.blue700); // КРИТИЧНО
-                    canvas.setLineWidth(0);
-                    canvas.drawRect(cx - barW / 2, y, barW, fH);
-                  }
-                  y += fH;
-                  if (cH > 0) {
-                    canvas.setFillColor(PdfColors.amber700);
-                    canvas.setStrokeColor(PdfColors.amber700); // КРИТИЧНО
-                    canvas.setLineWidth(0);
-                    canvas.drawRect(cx - barW / 2, y, barW, cH);
-                  }
-                }
-              },
-            ),
-          ),
-        ]),
-        pw.SizedBox(height: 6),
-        pw.SizedBox(
-          height: 14,
-          child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.center, children: [
-            _legendItem(PdfColors.red400, 'Белки'), pw.SizedBox(width: 16),
-            _legendItem(PdfColors.blue700, 'Жиры'), pw.SizedBox(width: 16),
-            _legendItem(PdfColors.amber700, 'Углеводы'),
-          ]),
-        ),
-        pw.SizedBox(height: 2),
-        pw.Row(children: [
-          pw.SizedBox(width: 35, height: 16),
-          _renderXAxisLabels(xFractions, xLabels, chartW),
-        ]),
-      ]),
-    );
-  }
-
-  pw.Widget _legendItem(PdfColor color, String label) => pw.Row(mainAxisSize: pw.MainAxisSize.min, children: [
-    pw.Container(width: 10, height: 10, color: color), pw.SizedBox(width: 4),
-    pw.Text(label, style: const pw.TextStyle(fontSize: 8))]);
-
-  pw.Widget _normDistributionChart(int total, int inNorm, int aboveNorm) {
-    if (total == 0) return pw.SizedBox.shrink();
-    final pct = (inNorm / total * 100).round();
-    return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-      pw.SizedBox(height: 40, child: pw.Row(children: [
-        pw.Expanded(flex: inNorm > 0 ? inNorm : 1, child: pw.Container(color: PdfColors.green200, alignment: pw.Alignment.center,
-            child: pw.Text('в норме', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: PdfColors.white)))),
-        pw.Expanded(flex: aboveNorm > 0 ? aboveNorm : 1, child: pw.Container(color: PdfColors.red400, alignment: pw.Alignment.center,
-            child: pw.Text('выше нормы', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: PdfColors.white)))),
-      ])),
-      pw.SizedBox(height: 4),
-      pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
-        pw.Text('$inNorm из $total ($pct%)', style: const pw.TextStyle(fontSize: 9)),
-        pw.Text('$aboveNorm из $total (${100-pct}%)', style: const pw.TextStyle(fontSize: 9))]),
-      pw.SizedBox(height: 12),
-      pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceAround, children: [
-        _metricCard('Всего\nизмерений', '$total', PdfColors.grey700),
-        _metricCard('В норме', '$inNorm\n($pct%)', PdfColors.green700),
-        _metricCard('Отклонения', '$aboveNorm\n(${100-pct}%)', PdfColors.red700)]),
-    ]);
-  }
-
-  pw.Widget _metricCard(String label, String value, PdfColor color) => pw.Container(width: 100,
-    padding: const pw.EdgeInsets.all(8), decoration: pw.BoxDecoration(color: PdfColors.grey100, borderRadius: pw.BorderRadius.circular(4)),
-    child: pw.Column(children: [
-      pw.Text(label, style: const pw.TextStyle(fontSize: 8), textAlign: pw.TextAlign.center),
-      pw.SizedBox(height: 4),
-      pw.Text(value, style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold, color: color), textAlign: pw.TextAlign.center)]));
-
+  // ===================== ДНЕВНИК =====================
   List<pw.Widget> _buildDay(List<_Diary> entries, String dateKey) {
     final date = DateTime.parse(dateKey);
     final widgets = <pw.Widget>[];
-    widgets.add(pw.Container(margin: const pw.EdgeInsets.only(top: 12, bottom: 6),
-      padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: pw.BoxDecoration(color: PdfColors.grey200, borderRadius: pw.BorderRadius.circular(4)),
-      child: pw.Text(DateFormat('dd.MM.yyyy EEEE', 'ru').format(date), style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold))));
+    widgets.add(pw.Container(
+        margin: const pw.EdgeInsets.only(top: 12, bottom: 6),
+        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: pw.BoxDecoration(
+            color: PdfColors.grey200, borderRadius: pw.BorderRadius.circular(4)),
+        child: pw.Text(DateFormat('dd.MM.yyyy EEEE', 'ru').format(date),
+            style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold))));
     final groups = <List<_Diary>>[];
-    for (final e in entries) { if (groups.isNotEmpty && groups.last.first.cat == e.cat) groups.last.add(e); else groups.add([e]); }
-    for (final g in groups) {
-      final t0 = DateFormat('HH:mm').format(g.first.dt), t1 = DateFormat('HH:mm').format(g.last.dt);
-      widgets.add(_groupBlock(g, g.length == 1 ? t0 : '$t0–$t1')); widgets.add(pw.SizedBox(height: 6)); }
-    double sSum = 0; int sCnt = 0; double cal = 0, prot = 0, fat = 0, carb = 0;
     for (final e in entries) {
-      if (e.cat == _DType.sugar) { sSum += e.sugar!.value; sCnt++; }
-      if (e.cat == _DType.food) { if (e.meal != null) { cal += e.meal!.totalCalories; prot += e.meal!.totalProteins; fat += e.meal!.totalFats; carb += e.meal!.totalCarbs; }
-      else if (e.food != null) { cal += e.food!.calories; prot += e.food!.proteins; fat += e.food!.fats; carb += e.food!.carbs; } }}
-    widgets.add(pw.Container(padding: const pw.EdgeInsets.all(6),
-      decoration: pw.BoxDecoration(color: PdfColors.green50, border: pw.Border.all(color: PdfColors.green200), borderRadius: pw.BorderRadius.circular(4)),
-      child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
-        pw.Text('Итог дня:', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
-        if (sCnt > 0) pw.Text('Ср. сахар: ${(sSum/sCnt).toStringAsFixed(1)}', style: const pw.TextStyle(fontSize: 9)),
-        pw.Text('${cal.round()} ккал', style: const pw.TextStyle(fontSize: 9)),
-        pw.Text('Б${prot.toStringAsFixed(0)} Ж${fat.toStringAsFixed(0)} У${carb.toStringAsFixed(0)}', style: const pw.TextStyle(fontSize: 9))])));
+      if (groups.isNotEmpty && groups.last.first.cat == e.cat)
+        groups.last.add(e);
+      else
+        groups.add([e]);
+    }
+    for (final g in groups) {
+      final t0 = DateFormat('HH:mm').format(g.first.dt),
+          t1 = DateFormat('HH:mm').format(g.last.dt);
+      widgets.add(_groupBlock(g, g.length == 1 ? t0 : '$t0–$t1'));
+      widgets.add(pw.SizedBox(height: 6));
+    }
+    double sSum = 0;
+    int sCnt = 0;
+    double cal = 0, prot = 0, fat = 0, carb = 0;
+    for (final e in entries) {
+      if (e.cat == _DType.sugar) {
+        sSum += e.sugar!.value;
+        sCnt++;
+      }
+      if (e.cat == _DType.food) {
+        if (e.meal != null) {
+          cal += e.meal!.totalCalories;
+          prot += e.meal!.totalProteins;
+          fat += e.meal!.totalFats;
+          carb += e.meal!.totalCarbs;
+        } else if (e.food != null) {
+          cal += e.food!.calories;
+          prot += e.food!.proteins;
+          fat += e.food!.fats;
+          carb += e.food!.carbs;
+        }
+      }
+    }
+    widgets.add(pw.Container(
+        padding: const pw.EdgeInsets.all(6),
+        decoration: pw.BoxDecoration(
+            color: PdfColors.green50,
+            border: pw.Border.all(color: PdfColors.green200),
+            borderRadius: pw.BorderRadius.circular(4)),
+        child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Text('Итог дня:',
+                  style:
+                      pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+              if (sCnt > 0)
+                pw.Text('Ср. сахар: ${(sSum / sCnt).toStringAsFixed(1)}',
+                    style: const pw.TextStyle(fontSize: 9)),
+              pw.Text('${cal.round()} ккал',
+                  style: const pw.TextStyle(fontSize: 9)),
+              pw.Text('Б${prot.toStringAsFixed(0)} Ж${fat.toStringAsFixed(0)} У${carb.toStringAsFixed(0)}',
+                  style: const pw.TextStyle(fontSize: 9))
+            ])));
     widgets.add(pw.SizedBox(height: 12));
     return widgets;
   }
 
   pw.Widget _groupBlock(List<_Diary> g, String timeStr) {
     switch (g.first.cat) {
-      case _DType.sugar: return pw.TableHelper.fromTextArray(border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
-          headerStyle: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.blue800),
-          cellStyle: const pw.TextStyle(fontSize: 8), cellPadding: const pw.EdgeInsets.all(3),
-          headers: ['Замер сахара ($timeStr)', 'Контекст', 'Заметка'],
-          data: g.map((e) => ['${DateFormat('HH:mm').format(e.dt)} — ${e.sugar!.value.toStringAsFixed(1)} ${e.sugar!.unit}', _contextLabel(e.sugar!.context), e.sugar!.note ?? '']).toList());
-      case _DType.food: return pw.TableHelper.fromTextArray(border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
-          headerStyle: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.brown800),
-          cellStyle: const pw.TextStyle(fontSize: 8), cellPadding: const pw.EdgeInsets.all(3),
-          headers: ['Приём пищи', 'Время', 'Состав', 'Ккал', 'Б', 'Ж', 'У'],
-          data: g.map((e) { if (e.meal != null) { final m = e.meal!;
-            return [m.mealType, DateFormat('HH:mm').format(m.dateTime), m.items.map((p) => '${p.productName} ${p.weightG.round()}г').join(', '),
-              m.totalCalories.round().toString(), m.totalProteins.toStringAsFixed(0), m.totalFats.toStringAsFixed(0), m.totalCarbs.toStringAsFixed(0)];
-          } else { final f = e.food!; return ['Продукт', DateFormat('HH:mm').format(f.dateTime), '${f.product.name} ${f.grams.round()}г',
-            f.calories.round().toString(), f.proteins.toStringAsFixed(0), f.fats.toStringAsFixed(0), f.carbs.toStringAsFixed(0)]; } }).toList());
-      case _DType.med: return pw.TableHelper.fromTextArray(border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
-          headerStyle: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.teal800),
-          cellStyle: const pw.TextStyle(fontSize: 8), cellPadding: const pw.EdgeInsets.all(3),
-          headers: ['Лекарства ($timeStr)', 'Дозировка'],
-          data: g.map((e) { final i = e.medItem!; return [i.productName, '${i.amount} ${i.unit}${(i.dosage != null && i.dosage!.isNotEmpty) ? ' · ${i.dosage}' : ''}']; }).toList());
+      case _DType.sugar:
+        return pw.TableHelper.fromTextArray(
+            border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
+            headerStyle: pw.TextStyle(
+                fontSize: 8,
+                fontWeight: pw.FontWeight.bold,
+                color: PdfColors.blue800),
+            cellStyle: const pw.TextStyle(fontSize: 8),
+            cellPadding: const pw.EdgeInsets.all(3),
+            headers: ['Замер сахара ($timeStr)', 'Контекст', 'Заметка'],
+            data: g
+                .map((e) => [
+                      '${DateFormat('HH:mm').format(e.dt)} — ${e.sugar!.value.toStringAsFixed(1)} ${e.sugar!.unit}',
+                      _contextLabel(e.sugar!.context),
+                      e.sugar!.note ?? ''
+                    ])
+                .toList());
+      case _DType.food:
+        return pw.TableHelper.fromTextArray(
+            border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
+            headerStyle: pw.TextStyle(
+                fontSize: 8,
+                fontWeight: pw.FontWeight.bold,
+                color: PdfColors.brown800),
+            cellStyle: const pw.TextStyle(fontSize: 8),
+            cellPadding: const pw.EdgeInsets.all(3),
+            headers: ['Приём пищи', 'Время', 'Состав', 'Ккал', 'Б', 'Ж', 'У'],
+            data: g.map((e) {
+              if (e.meal != null) {
+                final m = e.meal!;
+                return [
+                  m.mealType,
+                  DateFormat('HH:mm').format(m.dateTime),
+                  m.items
+                      .map((p) => '${p.productName} ${p.weightG.round()}г')
+                      .join(', '),
+                  m.totalCalories.round().toString(),
+                  m.totalProteins.toStringAsFixed(0),
+                  m.totalFats.toStringAsFixed(0),
+                  m.totalCarbs.toStringAsFixed(0)
+                ];
+              } else {
+                final f = e.food!;
+                return [
+                  'Продукт',
+                  DateFormat('HH:mm').format(f.dateTime),
+                  '${f.product.name} ${f.grams.round()}г',
+                  f.calories.round().toString(),
+                  f.proteins.toStringAsFixed(0),
+                  f.fats.toStringAsFixed(0),
+                  f.carbs.toStringAsFixed(0)
+                ];
+              }
+            }).toList());
+      case _DType.med:
+        return pw.TableHelper.fromTextArray(
+            border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey400),
+            headerStyle: pw.TextStyle(
+                fontSize: 8,
+                fontWeight: pw.FontWeight.bold,
+                color: PdfColors.teal800),
+            cellStyle: const pw.TextStyle(fontSize: 8),
+            cellPadding: const pw.EdgeInsets.all(3),
+            headers: ['Лекарства ($timeStr)', 'Дозировка'],
+            data: g
+                .map((e) {
+                  final i = e.medItem!;
+                  return [
+                    i.productName,
+                    '${i.amount} ${i.unit}${(i.dosage != null && i.dosage!.isNotEmpty) ? ' · ${i.dosage}' : ''}'
+                  ];
+                })
+                .toList());
     }
   }
 
   String _hh(int h) => '${h.toString().padLeft(2, '0')}:00';
-  String _contextLabel(String c) { switch (c) { case 'fasting': return 'Натощак'; case 'before_meal': return 'До еды';
-    case 'after_meal': return 'После еды'; case 'bedtime': return 'Перед сном'; default: return c; } }
-  pw.Widget _statBox(String label, String value) => pw.Column(mainAxisSize: pw.MainAxisSize.min, children: [
-    pw.Text(label, style: pw.TextStyle(fontSize: 8, color: PdfColors.grey700)),
-    pw.Text(value, style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold))]);
+
+  String _contextLabel(String c) {
+    switch (c) {
+      case 'fasting':
+        return 'Натощак';
+      case 'before_meal':
+        return 'До еды';
+      case 'after_meal':
+        return 'После еды';
+      case 'bedtime':
+        return 'Перед сном';
+      default:
+        return c;
+    }
+  }
 
   Future<pw.Font> _loadFont() async {
-    for (final path in ['/system/fonts/Roboto-Regular.ttf', '/system/fonts/NotoSans-Regular.ttf', '/system/fonts/DroidSans.ttf']) {
-      try { final f = File(path); if (await f.exists()) { final bytes = await f.readAsBytes();
-        if (bytes.lengthInBytes > 1000 && bytes[0] == 0x00 && bytes[1] == 0x01) return pw.Font.ttf(bytes.buffer.asByteData()); }} catch (_) {} }
-    try { final fd = await rootBundle.load('assets/fonts/Roboto-Regular.ttf');
-      if (fd.lengthInBytes > 1000 && fd.getUint8(0) == 0x00 && fd.getUint8(1) == 0x01) return pw.Font.ttf(fd); } catch (_) {}
+    for (final path in [
+      '/system/fonts/Roboto-Regular.ttf',
+      '/system/fonts/NotoSans-Regular.ttf',
+      '/system/fonts/DroidSans.ttf'
+    ]) {
+      try {
+        final f = File(path);
+        if (await f.exists()) {
+          final bytes = await f.readAsBytes();
+          if (bytes.lengthInBytes > 1000 &&
+              bytes[0] == 0x00 &&
+              bytes[1] == 0x01) {
+            return pw.Font.ttf(bytes.buffer.asByteData());
+          }
+        }
+      } catch (_) {}
+    }
+    try {
+      final fd = await rootBundle.load('assets/fonts/Roboto-Regular.ttf');
+      if (fd.lengthInBytes > 1000 &&
+          fd.getUint8(0) == 0x00 &&
+          fd.getUint8(1) == 0x01) {
+        return pw.Font.ttf(fd);
+      }
+    } catch (_) {}
     throw Exception('Шрифт с кириллицей не найден');
   }
 }
 
 enum _DType { sugar, food, med }
-class _Diary { final _DType cat; final DateTime dt; final SugarRecord? sugar; final MealEntry? meal; final FoodEntry? food; final MedicationProductItem? medItem;
-  _Diary(this.cat, this.dt, {this.sugar, this.meal, this.food, this.medItem}); }
-class _Spot { final double x, y; final String label; _Spot({required this.x, required this.y, required this.label}); }
-class _Macro { final double prot, fat, carb; _Macro(this.prot, this.fat, this.carb); }
-class _MacroSpot { final double x, prot, fat, carb; final String label;
-  _MacroSpot({required this.x, required this.prot, required this.fat, required this.carb, required this.label}); }
+
+class _Diary {
+  final _DType cat;
+  final DateTime dt;
+  final SugarRecord? sugar;
+  final MealEntry? meal;
+  final FoodEntry? food;
+  final MedicationProductItem? medItem;
+  _Diary(this.cat, this.dt, {this.sugar, this.meal, this.food, this.medItem});
+}
+
+class _Spot {
+  final double x, y;
+  final String label;
+  _Spot({required this.x, required this.y, required this.label});
+}
 
 
 
@@ -1969,6 +2186,7 @@ import '../models/food_entry.dart';
 import '../models/meal_entry.dart';
 import '../database/database_helper.dart';
 import '../widgets/food_search_delegate.dart';
+import '../services/local_food_service.dart';
 import 'add_meal_screen.dart';
 
 class FoodScreen extends StatefulWidget {
@@ -1980,6 +2198,7 @@ class FoodScreen extends StatefulWidget {
 
 class _FoodScreenState extends State<FoodScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
+  final LocalFoodService _localService = LocalFoodService();
   List<MealEntry> _allMeals = [];
   List<FoodEntry> _allFoodEntries = [];
   bool _isLoading = true;
@@ -2047,14 +2266,12 @@ class _FoodScreenState extends State<FoodScreen> {
       _mealsOn(date).fold(0.0, (s, m) => s + m.totalCalories) +
       _entriesOn(date).fold(0.0, (s, e) => s + e.calories);
 
-  // Пилюля дня: по дневному диапазону
   Color _dayBadgeColor(double cal) {
     if (cal > _maxCalories) return Colors.red.shade400;
     if (cal < _minCalories) return Colors.amber.shade400;
     return Colors.green.shade400;
   }
 
-  // Полоска приёма: по порогу на один приём
   Color _mealBarColor(double cal) {
     if (cal > _caloriePerMeal * 1.5) return Colors.red.shade400;
     if (cal > _caloriePerMeal) return Colors.amber.shade400;
@@ -2500,6 +2717,7 @@ class _FoodScreenState extends State<FoodScreen> {
         fats100g: result['fats'] as double?,
         carbs100g: result['carbs'] as double?,
         sugar100g: result['sugar'] as double?,
+        gi: result['gi'] as int?,
         isManual: true,
       );
       await _db.updateManualProduct(updated, product.id!);
@@ -2535,6 +2753,7 @@ class _FoodScreenState extends State<FoodScreen> {
         fats100g: result['fats'] as double?,
         carbs100g: result['carbs'] as double?,
         sugar100g: result['sugar'] as double?,
+        gi: result['gi'] as int?,
         isManual: true,
       );
       await _db.insertManualProduct(product);
@@ -2543,13 +2762,23 @@ class _FoodScreenState extends State<FoodScreen> {
 
   Future<void> _addFoodEntry(
       BuildContext context, FoodProduct product) async {
-    final grams = await showDialog<double>(
+    // Получаем единицы измерения для продукта
+    final units = product.id != null
+        ? await _localService.getProductUnits(product.id!)
+        : <Map<String, dynamic>>[];
+
+    final result = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (ctx) => _GramsDialog(productName: product.name),
+      builder: (ctx) => _WeightDialogWithUnits(
+        productName: product.name,
+        units: units,
+        initialWeight: 100.0,
+      ),
     );
-    if (grams != null && grams > 0) {
-      final entry =
-          FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
+
+    if (result != null) {
+      final grams = result['grams'] as double;
+      final entry = FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
       await _db.insertFoodEntry(entry);
       await _db.recordProductUsage(
         product.name,
@@ -2608,22 +2837,34 @@ class _FoodScreenState extends State<FoodScreen> {
   }
 }
 
-class _GramsDialog extends StatefulWidget {
+/// Диалог веса с dropdown единиц измерения
+class _WeightDialogWithUnits extends StatefulWidget {
   final String productName;
+  final List<Map<String, dynamic>> units;
   final double initialWeight;
-  const _GramsDialog({required this.productName, this.initialWeight = 100});
+
+  const _WeightDialogWithUnits({
+    required this.productName,
+    required this.units,
+    this.initialWeight = 100.0,
+  });
 
   @override
-  State<_GramsDialog> createState() => _GramsDialogState();
+  State<_WeightDialogWithUnits> createState() => _WeightDialogWithUnitsState();
 }
 
-class _GramsDialogState extends State<_GramsDialog> {
+class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
   late TextEditingController _c;
+  late String _selectedUnitName;
+  late Map<String, dynamic> _selectedUnit;
   double _currentWeight = 0;
 
   @override
   void initState() {
     super.initState();
+    // Выбираем первую единицу (обычно граммы)
+    _selectedUnit = widget.units.isNotEmpty ? widget.units.first : {'name': 'грамм', 'cals': 0, 'prot': 0, 'fats': 0, 'carb': 0, 'idx': 0, 'unit_type': 'per_gram'};
+    _selectedUnitName = _selectedUnit['name'] ?? 'грамм';
     _currentWeight = widget.initialWeight;
     _c = TextEditingController(text: _currentWeight.toStringAsFixed(0));
     _c.addListener(() {
@@ -2645,50 +2886,81 @@ class _GramsDialogState extends State<_GramsDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: Text(widget.productName, textAlign: TextAlign.center),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Material(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  shape: const CircleBorder(),
-                  child: IconButton(
-                    icon: const Icon(Icons.remove, size: 28),
-                    onPressed: () => _adjust(-100),
-                  ),
-                ),
-                const SizedBox(width: 16),
-                SizedBox(
-                  width: 120,
-                  child: TextField(
-                    controller: _c,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                        fontSize: 24, fontWeight: FontWeight.bold),
-                    keyboardType: TextInputType.numberWithOptions(decimal: true),
-                    decoration: const InputDecoration(
-                      labelText: 'Вес',
-                      suffixText: 'г',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 16),
-                Material(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  shape: const CircleBorder(),
-                  child: IconButton(
-                    icon: const Icon(Icons.add, size: 28),
-                    onPressed: () => _adjust(100),
-                  ),
-                ),
-              ],
+  Widget build(BuildContext context) {
+    final hasMultipleUnits = widget.units.length > 1;
+    final unitType = _selectedUnit['unit_type'] ?? 'per_gram';
+    final isAbsolute = unitType == 'absolute';
+
+    return AlertDialog(
+      title: Text(widget.productName, textAlign: TextAlign.center),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Dropdown единиц измерения (если их больше одной)
+          if (hasMultipleUnits) ...[
+            DropdownButtonFormField<String>(
+              value: _selectedUnitName,
+              decoration: const InputDecoration(
+                labelText: 'Единица измерения',
+                border: OutlineInputBorder(),
+              ),
+              items: widget.units.map<DropdownMenuItem<String>>((u) {
+                final name = (u['name'] ?? 'грамм').toString();
+                return DropdownMenuItem<String>(value: name, child: Text(name));
+              }).toList(),
+              onChanged: (v) {
+                if (v != null) {
+                  setState(() {
+                    _selectedUnitName = v;
+                    _selectedUnit = widget.units.firstWhere((u) => u['name'] == v, orElse: () => widget.units.first);
+                  });
+                }
+              },
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 16),
+          ],
+          // Поле ввода количества
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Material(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  icon: const Icon(Icons.remove, size: 28),
+                  onPressed: () => _adjust(-1),
+                ),
+              ),
+              const SizedBox(width: 16),
+              SizedBox(
+                width: 120,
+                child: TextField(
+                  controller: _c,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      fontSize: 24, fontWeight: FontWeight.bold),
+                  keyboardType: TextInputType.numberWithOptions(decimal: true),
+                  decoration: InputDecoration(
+                    labelText: 'Количество',
+                    suffixText: isAbsolute ? _selectedUnitName : 'г',
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Material(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  icon: const Icon(Icons.add, size: 28),
+                  onPressed: () => _adjust(1),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // Быстрые кнопки (только для граммов)
+          if (!isAbsolute) ...[
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -2706,21 +2978,38 @@ class _GramsDialogState extends State<_GramsDialog> {
               ],
             ),
           ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final v = double.tryParse(_c.text);
-              if (v != null && v > 0) Navigator.pop(context, v);
-            },
-            child: const Text('Сохранить'),
-          ),
         ],
-      );
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final v = double.tryParse(_c.text);
+            if (v != null && v > 0) {
+              // Пересчитываем в граммы если единица абсолютная
+              double grams = v;
+              if (isAbsolute) {
+                // Для абсолютных единиц: carb = углеводы на единицу
+                // Нужно пересчитать в граммы на основе carb из idx=0
+                final carbPerUnit = (_selectedUnit['carb'] as num?)?.toDouble() ?? 0;
+                final carbPer100g = widget.units.isNotEmpty 
+                    ? (widget.units.firstWhere((u) => (u['idx'] as int?) == 0, orElse: () => widget.units.first)['carb'] as num?)?.toDouble() ?? 1
+                    : 1;
+                if (carbPer100g > 0) {
+                  grams = (carbPerUnit / carbPer100g) * 100 * v;
+                }
+              }
+              Navigator.pop(context, {'grams': grams, 'unit': _selectedUnitName});
+            }
+          },
+          child: const Text('Сохранить'),
+        ),
+      ],
+    );
+  }
 }
 
 class _ManualProductDialog extends StatefulWidget {
@@ -2739,6 +3028,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
   final _fatC = TextEditingController();
   final _carbC = TextEditingController();
   final _sugC = TextEditingController();
+  final _giC = TextEditingController();
 
   @override
   void initState() {
@@ -2749,6 +3039,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
     _fatC.text = widget.existing?.fats100g?.toString() ?? '';
     _carbC.text = widget.existing?.carbs100g?.toString() ?? '';
     _sugC.text = widget.existing?.sugar100g?.toString() ?? '';
+    _giC.text = widget.existing?.gi?.toString() ?? '';
   }
 
   @override
@@ -2759,6 +3050,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
     _fatC.dispose();
     _carbC.dispose();
     _sugC.dispose();
+    _giC.dispose();
     super.dispose();
   }
 
@@ -2805,6 +3097,12 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
                   keyboardType: TextInputType.numberWithOptions(decimal: true),
                   decoration: const InputDecoration(labelText: 'Сахар/100г'),
                 ),
+                const SizedBox(height: 8),
+                TextFormField(
+                  controller: _giC,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Гликемический индекс (ГИ)'),
+                ),
               ],
             ),
           ),
@@ -2824,6 +3122,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
                   'fats': _p(_fatC.text),
                   'carbs': _p(_carbC.text),
                   'sugar': _p(_sugC.text),
+                  'gi': int.tryParse(_giC.text),
                 });
               }
             },
@@ -2841,73 +3140,34 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
 ФАЙЛ: /home/fagot/sugar-food-app/lib/screens/settings_screen.dart
 ========================================================
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import '../database/database_helper.dart';
 import '../services/local_food_service.dart';
-import '../services/export_service.dart';
-import '../config.dart';
 import '../utils/theme_manager.dart';
 import 'diagnostics_screen.dart';
 import 'sync_screen.dart';
 import 'backup_screen.dart';
 import 'log_viewer_screen.dart';
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
+
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
+
 class _SettingsScreenState extends State<SettingsScreen> {
-  double _minSugar = 4.0;
-  double _maxSugar = 7.0;
-  double _minCalories = 1500;
-  double _maxCalories = 2500;
-  double _caloriePerMeal = 800;
-  String _sugarUnit = 'mmol/L';
-  final LocalFoodService _localFoodService = LocalFoodService();
-  final ExportService _exportService = ExportService();
-  bool _isDownloading = false;
-  double _downloadProgress = 0.0;
+  final _localService = LocalFoodService();
   int? _dbSizeMb;
   bool _dbAvailable = false;
+
   @override
   void initState() {
     super.initState();
-    _loadSettings();
-    _checkDatabaseStatus();
+    _loadDbInfo();
   }
-  Future<void> _loadSettings() async {
-    final prefs = await SharedPreferences.getInstance();
-    setState(() {
-      _minSugar = prefs.getDouble('min_sugar') ?? 4.0;
-      _maxSugar = prefs.getDouble('max_sugar') ?? 7.0;
-      _minCalories = prefs.getDouble('calorie_min') ?? 1500.0;
-      _maxCalories = prefs.getDouble('calorie_max') ?? 2500.0;
-      _caloriePerMeal = prefs.getDouble('calorie_per_meal') ?? 800.0;
-      _sugarUnit = prefs.getString('sugar_unit') ?? 'mmol/L';
-    });
-  }
-  Future<void> _saveSugar() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble('min_sugar', _minSugar);
-    await prefs.setDouble('max_sugar', _maxSugar);
-  }
-  Future<void> _saveCalories() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble('calorie_min', _minCalories);
-    await prefs.setDouble('calorie_max', _maxCalories);
-  }
-  Future<void> _saveCaloriePerMeal() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble('calorie_per_meal', _caloriePerMeal);
-  }
-  Future<void> _saveUnit() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('sugar_unit', _sugarUnit);
-  }
-  Future<void> _checkDatabaseStatus() async {
-    final available = await _localFoodService.isDbAvailable();
-    int? size;
-    if (available) size = await _localFoodService.getDatabaseSizeMb();
+
+  Future<void> _loadDbInfo() async {
+    final available = await _localService.isDbAvailable();
+    final size = await _localService.getDatabaseSizeMb();
     if (mounted) {
       setState(() {
         _dbAvailable = available;
@@ -2915,74 +3175,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
     }
   }
-  Future<void> _downloadDatabase() async {
-    if (_isDownloading) return;
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Загрузить базу продуктов?'),
-        content: const Text(
-          'Будет скачан файл ~200 МБ с локального сервера. '
-          'Убедитесь, что вы подключены к той же сети.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Загрузить'),
-          ),
-        ],
-      ),
-    );
-    if (confirm != true) return;
-    setState(() {
-      _isDownloading = true;
-      _downloadProgress = 0.0;
-    });
-    try {
-      await _localFoodService.downloadDatabase(onProgress: (progress) {
-        if (mounted) setState(() => _downloadProgress = progress);
-      });
-      final size = await _localFoodService.getDatabaseSizeMb();
-      if (mounted) {
-        setState(() {
-          _dbAvailable = true;
-          _dbSizeMb = size;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('База загружена! Размер: ${size ?? 0} МБ')),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Ошибка загрузки: $e')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _isDownloading = false);
-    }
-  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: const Text('Настройки')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
         children: [
-          Text('Синхронизация', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text('База продуктов',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: Colors.grey.shade600,
+                    )),
+          ),
           Card(
+            margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: ListTile(
+              leading: const Icon(Icons.storage, color: Colors.green),
+              title: const Text('Статус базы продуктов'),
+              subtitle: Text(_dbAvailable
+                  ? 'Установлена: ${_dbSizeMb ?? '?'} МБ (встроена в APK)'
+                  : 'База не найдена. Перезапустите приложение.'),
+              trailing: Icon(
+                _dbAvailable ? Icons.check_circle : Icons.error_outline,
+                color: _dbAvailable ? Colors.green : Colors.red,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text('Данные',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: Colors.grey.shade600,
+                    )),
+          ),
+          Card(
+            margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
             child: Column(
               children: [
                 ListTile(
-                  leading: const Icon(Icons.cloud_sync),
-                  title: const Text('Синхронизация данных'),
-                  subtitle: Text('Сервер: ${AppConfig.serverBaseUrl}'),
+                  leading: const Icon(Icons.sync),
+                  title: const Text('Синхронизация'),
+                  subtitle: const Text('Настройки синхронизации с сервером'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.push(
                     context,
@@ -2992,8 +3229,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.backup),
-                  title: const Text('Бэкап данных'),
-                  subtitle: const Text('Локальное резервное копирование'),
+                  title: const Text('Резервная копия'),
+                  subtitle: const Text('Экспорт/импорт данных'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.push(
                     context,
@@ -3003,262 +3240,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 24),
-          Text('Отчёт', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text('Внешний вид',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: Colors.grey.shade600,
+                    )),
+          ),
           Card(
+            margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: ListTile(
+              leading: const Icon(Icons.brightness_6),
+              title: const Text('Тема оформления'),
+              subtitle: const Text('Светлая / тёмная / системная'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _showThemeDialog(context),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text('Система',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: Colors.grey.shade600,
+                    )),
+          ),
+          Card(
+            margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
             child: Column(
               children: [
-                ListTile(
-                  leading: const Icon(Icons.picture_as_pdf, color: Colors.red),
-                  title: const Text('Отчёт в PDF'),
-                  subtitle: const Text('Сводка, графики и дневник за период'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _exportService.showPdfExportDialog(context),
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.copy_all),
-                  title: const Text('Удалить дубликаты'),
-                  subtitle: const Text('Очистить повторяющиеся записи сахара и питания'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () async {
-                    final confirm = await showDialog<bool>(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        title: const Text('Удалить дубликаты?'),
-                        content: const Text(
-                          'Будут удалены повторяющиеся записи сахара '
-                          '(одинаковые дата+время+значение+контекст). '
-                          'Лекарства и питание не затрагиваются.',
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx, false),
-                            child: const Text('Отмена'),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(ctx, true),
-                            child: const Text('Удалить'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (confirm == true) {
-                      await DatabaseHelper.instance.removeSugarDuplicates();
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Дубликаты сахара удалены')),
-                        );
-                      }
-                    }
-                  },
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('Целевой диапазон сахара', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('От', style: theme.textTheme.bodySmall),
-                            Text('${_minSugar.toStringAsFixed(1)} $_sugarUnit',
-                                style: theme.textTheme.titleLarge),
-                          ],
-                        ),
-                      ),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text('До', style: theme.textTheme.bodySmall),
-                            Text('${_maxSugar.toStringAsFixed(1)} $_sugarUnit',
-                                style: theme.textTheme.titleLarge),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  RangeSlider(
-                    values: RangeValues(_minSugar, _maxSugar),
-                    min: 2.0,
-                    max: 15.0,
-                    divisions: 52,
-                    labels: RangeLabels(
-                      _minSugar.toStringAsFixed(1),
-                      _maxSugar.toStringAsFixed(1),
-                    ),
-                    onChanged: (values) => setState(() {
-                      _minSugar = values.start;
-                      _maxSugar = values.end;
-                    }),
-                    onChangeEnd: (_) => _saveSugar(),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('Норма калорий за день', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('От', style: theme.textTheme.bodySmall),
-                            Text('${_minCalories.round()} ккал',
-                                style: theme.textTheme.titleLarge),
-                          ],
-                        ),
-                      ),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text('До', style: theme.textTheme.bodySmall),
-                            Text('${_maxCalories.round()} ккал',
-                                style: theme.textTheme.titleLarge),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  RangeSlider(
-                    values: RangeValues(_minCalories, _maxCalories),
-                    min: 500,
-                    max: 5000,
-                    divisions: 45,
-                    labels: RangeLabels(
-                      _minCalories.round().toString(),
-                      _maxCalories.round().toString(),
-                    ),
-                    onChanged: (values) => setState(() {
-                      _minCalories = values.start;
-                      _maxCalories = values.end;
-                    }),
-                    onChangeEnd: (_) => _saveCalories(),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('Норма калорий на один приём',
-              style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Максимум за один приём: ${_caloriePerMeal.round()} ккал',
-                      style: theme.textTheme.titleLarge),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Полоска у приёма пищи зелёная в норме, янтарная при превышении, красная при сильном превышении.',
-                    style: theme.textTheme.bodySmall
-                        ?.copyWith(color: Colors.grey.shade600),
-                  ),
-                  const SizedBox(height: 16),
-                  Slider(
-                    value: _caloriePerMeal,
-                    min: 200,
-                    max: 2000,
-                    divisions: 36,
-                    label: '${_caloriePerMeal.round()} ккал',
-                    onChanged: (v) => setState(() => _caloriePerMeal = v),
-                    onChangeEnd: (v) => _saveCaloriePerMeal(),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('Единицы измерения', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: SwitchListTile(
-              title: const Text('mmol/L'),
-              subtitle: Text(_sugarUnit == 'mmol/L'
-                  ? 'Текущая единица'
-                  : 'Нажмите чтобы переключить'),
-              value: _sugarUnit == 'mmol/L',
-              onChanged: (v) {
-                setState(() => _sugarUnit = v ? 'mmol/L' : 'mg/dL');
-                _saveUnit();
-              },
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('Оформление', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: ListenableBuilder(
-              listenable: ThemeManager.instance,
-              builder: (context, _) {
-                final isDark = ThemeManager.instance.isDark;
-                return SwitchListTile(
-                  title: const Text('Тёмная тема'),
-                  value: isDark,
-                  onChanged: (v) => ThemeManager.instance
-                      .setThemeMode(v ? ThemeMode.dark : ThemeMode.light),
-                  secondary:
-                      Icon(isDark ? Icons.dark_mode : Icons.light_mode),
-                );
-              },
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('Данные', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: Column(
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.download),
-                  title: const Text('Загрузить базу продуктов'),
-                  subtitle: _dbAvailable
-                      ? Text('Установлена: $_dbSizeMb МБ')
-                      : const Text('Скачать с локального сервера'),
-                  trailing: _isDownloading
-                      ? SizedBox(
-                          width: 24,
-                          height: 24,
-                          child: CircularProgressIndicator(
-                            value: _downloadProgress > 0
-                                ? _downloadProgress
-                                : null,
-                            strokeWidth: 2,
-                          ),
-                        )
-                      : const Icon(Icons.chevron_right),
-                  onTap: _isDownloading ? null : _downloadDatabase,
-                ),
-                const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.bug_report),
                   title: const Text('Диагностика'),
-                  subtitle: const Text('Проверить состояние базы данных'),
+                  subtitle: const Text('Статистика и отладка'),
+                  trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.push(
                     context,
                     MaterialPageRoute(
@@ -3267,7 +3283,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  leading: const Icon(Icons.list_alt),
+                  leading: const Icon(Icons.article),
                   title: const Text('Просмотр логов'),
                   subtitle: const Text('Журнал работы приложения'),
                   trailing: const Icon(Icons.chevron_right),
@@ -3277,68 +3293,73 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         builder: (_) => const LogViewerScreen()),
                   ),
                 ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.sync_problem),
-                  title: const Text('Повторная синхронизация'),
-                  subtitle: const Text(
-                      'Сбросить synced и отправить все данные на сервер'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () async {
-                    final confirm = await showDialog<bool>(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        title: const Text('Повторная синхронизация?'),
-                        content: const Text(
-                          'Все данные будут отправлены на сервер заново. '
-                          'Убедитесь, что сервер очищен и готов к приёму данных.',
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx, false),
-                            child: const Text('Отмена'),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(ctx, true),
-                            child: const Text('Сбросить и синхронизировать'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (confirm == true) {
-                      await DatabaseHelper.instance.resetAllSynced();
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                            content: Text(
-                                'Synced сброшен. Запустите синхронизацию.')),
-                      );
-                    }
-                  },
-                ),
               ],
             ),
           ),
-          const SizedBox(height: 24),
-          Card(
-            color: Colors.amber.shade50,
-            child: const Padding(
-              padding: EdgeInsets.all(12),
-              child: Row(
-                children: [
-                  Icon(Icons.info_outline, color: Colors.amber),
-                  SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      'Приложение не является медицинским изделием '
-                      'и не заменяет консультацию врача.',
-                      style: TextStyle(fontSize: 12),
+          const SizedBox(height: 32),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: Card(
+              color: Colors.amber,
+              child: Padding(
+                padding: EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    Icon(Icons.info_outline, color: Colors.black87),
+                    SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'Приложение не является медицинским изделием '
+                        'и не заменяет консультацию врача.',
+                        style:
+                            TextStyle(fontSize: 12, color: Colors.black87),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
           const SizedBox(height: 32),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showThemeDialog(BuildContext context) async {
+    final current = ThemeManager.instance.themeMode;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Тема оформления'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () {
+              ThemeManager.instance.setThemeMode(ThemeMode.system);
+              Navigator.pop(ctx);
+            },
+            child: const Text('Системная'),
+          ),
+          SimpleDialogOption(
+            onPressed: () {
+              ThemeManager.instance.setThemeMode(ThemeMode.light);
+              Navigator.pop(ctx);
+            },
+            child: const Text('Светлая'),
+          ),
+          SimpleDialogOption(
+            onPressed: () {
+              ThemeManager.instance.setThemeMode(ThemeMode.dark);
+              Navigator.pop(ctx);
+            },
+            child: const Text('Тёмная'),
+          ),
+          if (current != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+              child: Text('Текущая: ${current.toString().split('.').last}',
+                  style: const TextStyle(fontSize: 12, color: Colors.grey)),
+            ),
         ],
       ),
     );
@@ -3544,7 +3565,11 @@ class _BackupScreenState extends State<BackupScreen> {
       final manualProducts = <Map<String, dynamic>>[];
       for (final product in allManual) {
         final name = product['name'] as String?;
-        if (name != null && manualSeen.add(name)) manualProducts.add(product);
+        if (name != null && manualSeen.add(name)) {
+    final gi = product['gi'];
+    if (gi != null) product['gi'] = gi;
+    manualProducts.add(product);
+  }
       }
       final medEntrySeen = <String>{};
       final medEntries = <Map<String, dynamic>>[];
@@ -4345,6 +4370,8 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
 ФАЙЛ: /home/fagot/sugar-food-app/lib/screens/splash_screen.dart
 ========================================================
 import 'package:flutter/material.dart';
+import '../services/local_food_service.dart';
+import '../utils/app_logger.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -4354,15 +4381,47 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen> {
+  String _status = 'Инициализация...';
+  bool _error = false;
+
   @override
   void initState() {
     super.initState();
-    // Auto-navigate after delay
-    Future.delayed(const Duration(seconds: 4), () {
+    _init();
+  }
+
+  Future<void> _init() async {
+    try {
+      setState(() => _status = 'Копирование базы продуктов...');
+      await AppLogger.log('Splash: старт инициализации');
+      final service = LocalFoodService();
+      await service.copyDatabaseFromAssets();
+      final available = await service.isDbAvailable();
+      if (!available) {
+        setState(() {
+          _status = 'Ошибка: база продуктов не найдена в APK';
+          _error = true;
+        });
+        await AppLogger.log('Splash: база не скопирована', level: 'ERROR');
+        return;
+      }
+      final size = await service.getDatabaseSizeMb();
+      await AppLogger.log('Splash: база готова (${size} МБ)');
+      if (!mounted) return;
+      setState(() => _status = 'Запуск приложения...');
+      await Future.delayed(const Duration(milliseconds: 400));
       if (mounted) {
         Navigator.of(context).pushReplacementNamed('/home');
       }
-    });
+    } catch (e) {
+      await AppLogger.log('Splash error: $e', level: 'ERROR');
+      if (mounted) {
+        setState(() {
+          _status = 'Ошибка: $e';
+          _error = true;
+        });
+      }
+    }
   }
 
   @override
@@ -4372,42 +4431,49 @@ class _SplashScreenState extends State<SplashScreen> {
         child: Padding(
           padding: const EdgeInsets.all(32),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(
-                Icons.monitor_heart,
-                size: 80,
-                color: Colors.red,
+              Icon(
+                _error ? Icons.error_outline : Icons.local_hospital,
+                size: 64,
+                color: _error
+                    ? Colors.red
+                    : Theme.of(context).colorScheme.primary,
               ),
               const SizedBox(height: 24),
-              const Text(
+              Text(
                 'Дневник сахара и питания',
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                ),
+                style: Theme.of(context).textTheme.titleLarge,
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 32),
-              Card(
-                color: Colors.amber.shade50,
-                child: const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Column(
-                    children: [
-                      Icon(Icons.info_outline, color: Colors.amber, size: 32),
-                      SizedBox(height: 12),
-                      Text(
-                        'Приложение не является медицинским изделием\nи не заменяет консультацию врача.',
-                        style: TextStyle(fontSize: 14),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
+              if (!_error)
+                const CircularProgressIndicator()
+              else
+                const Icon(Icons.refresh, size: 32),
+              const SizedBox(height: 16),
+              Text(
+                _status,
+                style: TextStyle(
+                  color: _error ? Colors.red : Colors.grey.shade600,
+                  fontSize: 14,
                 ),
+                textAlign: TextAlign.center,
               ),
-              const SizedBox(height: 48),
-              const CircularProgressIndicator(),
+              if (_error) ...[
+                const SizedBox(height: 16),
+                TextButton.icon(
+                  onPressed: () {
+                    setState(() {
+                      _error = false;
+                      _status = 'Повторная попытка...';
+                    });
+                    _init();
+                  },
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Повторить'),
+                ),
+              ],
             ],
           ),
         ),
@@ -5190,11 +5256,19 @@ class _SummaryScreenState extends State<SummaryScreen> {
   double _maxSugarRange = 7.0;
   List<FlSpot> _calorieSpots = [];
   double _calorieMaxDays = 1;
-
-  // Данные для почасового графика сахара
   final Map<int, double> _hourlySugarAvg = {};
   final Map<int, int> _hourlySugarCount = {};
   double _hourlyYMax = 0;
+  final Map<String, double> _contextSugarAvg = {};
+  final Map<String, int> _contextSugarCount = {};
+
+  static const List<({String key, String label, Color color})> _contextMeta = [
+    (key: 'fasting',     label: 'Натощак',    color: Color(0xFF1E88E5)),
+    (key: 'before_meal', label: 'До еды',     color: Color(0xFF43A047)),
+    (key: 'after_meal',  label: 'После еды',  color: Color(0xFFFB8C00)),
+    (key: 'bedtime',     label: 'Перед сном', color: Color(0xFF8E24AA)),
+    (key: 'other',       label: 'Другое',     color: Color(0xFF757575)),
+  ];
 
   @override
   void initState() {
@@ -5267,7 +5341,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
           values.where((v) => v >= _minSugarRange && v <= _maxSugarRange).length;
     }
 
-    // Почасовая агрегация сахара
     final hourSums = <int, double>{};
     final hourCounts = <int, int>{};
     for (final r in sugarRecords) {
@@ -5283,12 +5356,25 @@ class _SummaryScreenState extends State<SummaryScreen> {
       if (avg > hourlyYMax) hourlyYMax = avg;
     }
 
+    final contextSums = <String, double>{};
+    final contextCounts = <String, int>{};
+    for (final r in sugarRecords) {
+      final c = r.context.isEmpty ? 'other' : r.context;
+      contextSums[c] = (contextSums[c] ?? 0) + r.value;
+      contextCounts[c] = (contextCounts[c] ?? 0) + 1;
+    }
+    final contextAvg = <String, double>{};
+    for (final entry in contextSums.entries) {
+      contextAvg[entry.key] = entry.value / contextCounts[entry.key]!;
+    }
+
     final mealsByDay = <String, List<MealEntry>>{};
     for (final meal in meals) {
       final key =
           '${meal.dateTime.year}-${meal.dateTime.month.toString().padLeft(2, '0')}-${meal.dateTime.day.toString().padLeft(2, '0')}';
       mealsByDay.putIfAbsent(key, () => []).add(meal);
     }
+
     double totalCalories = 0, totalProteins = 0, totalFats = 0, totalCarbs = 0;
     int daysWithinGoal = 0;
     final calorieByDay = <String, double>{};
@@ -5308,6 +5394,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
       totalCarbs += dayCarbs;
       if (dayCalories <= _calorieGoal) daysWithinGoal++;
     }
+
     final daysWithMeals = mealsByDay.length;
     final avgCalories =
         daysWithMeals > 0 ? (totalCalories / daysWithMeals) : 0.0;
@@ -5315,6 +5402,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
         daysWithMeals > 0 ? (totalProteins / daysWithMeals) : 0.0;
     final avgFats = daysWithMeals > 0 ? (totalFats / daysWithMeals) : 0.0;
     final avgCarbs = daysWithMeals > 0 ? (totalCarbs / daysWithMeals) : 0.0;
+
     final periodDays = end.difference(start).inDays <= 0
         ? 1.0
         : end.difference(start).inDays.toDouble();
@@ -5351,6 +5439,12 @@ class _SummaryScreenState extends State<SummaryScreen> {
           ..clear()
           ..addAll(hourCounts);
         _hourlyYMax = hourlyYMax;
+        _contextSugarAvg
+          ..clear()
+          ..addAll(contextAvg);
+        _contextSugarCount
+          ..clear()
+          ..addAll(contextCounts);
         _isLoading = false;
       });
     }
@@ -5394,11 +5488,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     _buildSugarStatsCard(theme),
                     const SizedBox(height: 16),
                     SugarGraph(
-                      records: _sugarRecords,
-                      minRange: _minSugarRange,
-                      maxRange: _maxSugarRange),
+                        records: _sugarRecords,
+                        minRange: _minSugarRange,
+                        maxRange: _maxSugarRange),
                     const SizedBox(height: 24),
                     _buildHourlySugarGraph(theme),
+                    const SizedBox(height: 24),
+                    _buildContextSugarChart(theme),
                     const SizedBox(height: 24),
                   ],
                   if (_daysWithMeals > 0) ...[
@@ -5434,10 +5530,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
     );
   }
 
-  /// Почасовой график сахара: X = 0..23 часа, Y = среднее значение
   Widget _buildHourlySugarGraph(ThemeData theme) {
     if (_hourlySugarAvg.isEmpty) return const SizedBox.shrink();
-
     final spots = <FlSpot>[];
     for (int h = 0; h < 24; h++) {
       if (_hourlySugarAvg.containsKey(h)) {
@@ -5564,6 +5658,167 @@ class _SummaryScreenState extends State<SummaryScreen> {
     );
   }
 
+  Widget _buildContextSugarChart(ThemeData theme) {
+    final presentContexts = _contextMeta
+        .where((m) => _contextSugarAvg.containsKey(m.key))
+        .toList();
+
+    if (presentContexts.isEmpty) return const SizedBox.shrink();
+
+    final barGroups = <BarChartGroupData>[];
+    for (int i = 0; i < presentContexts.length; i++) {
+      final meta = presentContexts[i];
+      final avg = _contextSugarAvg[meta.key]!;
+      barGroups.add(
+        BarChartGroupData(
+          x: i,
+          barRods: [
+            BarChartRodData(
+              toY: avg,
+              color: meta.color,
+              width: 28,
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(6),
+                topRight: Radius.circular(6),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final maxYValue = presentContexts
+        .map((m) => _contextSugarAvg[m.key]!)
+        .reduce((a, b) => a > b ? a : b);
+    final chartMaxY = (maxYValue * 1.25).clamp(8.0, double.infinity);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('Сахар по типу замера', style: theme.textTheme.titleMedium),
+            const SizedBox(width: 8),
+            Icon(Icons.bar_chart, size: 18, color: Colors.grey.shade600),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Среднее значение сахара в зависимости от контекста измерения',
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 260,
+          child: BarChart(
+            BarChartData(
+              alignment: BarChartAlignment.spaceAround,
+              maxY: chartMaxY,
+              minY: 0,
+              barGroups: barGroups,
+              gridData: FlGridData(
+                show: true,
+                drawVerticalLine: false,
+                horizontalInterval: 1,
+                getDrawingHorizontalLine: (value) => FlLine(
+                  color: Colors.grey.shade200,
+                  strokeWidth: 1,
+                ),
+              ),
+              titlesData: FlTitlesData(
+                leftTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 40,
+                    interval: 1,
+                    getTitlesWidget: (value, meta) {
+                      if (value == 0) return const Text('');
+                      return Text(
+                        value.toStringAsFixed(0),
+                        style: const TextStyle(fontSize: 10),
+                      );
+                    },
+                  ),
+                ),
+                bottomTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 36,
+                    getTitlesWidget: (value, meta) {
+                      final idx = value.round();
+                      if (idx < 0 || idx >= presentContexts.length) {
+                        return const Text('');
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          presentContexts[idx].label,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: presentContexts[idx].color,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              borderData: FlBorderData(show: false),
+              barTouchData: BarTouchData(
+                touchTooltipData: BarTouchTooltipData(
+                  getTooltipItem: (group, groupIndex, rod, rodIndex) {
+                    final meta = presentContexts[group.x];
+                    final avg = _contextSugarAvg[meta.key]!;
+                    final count = _contextSugarCount[meta.key]!;
+                    return BarTooltipItem(
+                      '${meta.label}\n'
+                      'Среднее: ${avg.toStringAsFixed(2)} ммоль/л\n'
+                      'Замеров: $count',
+                      TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 6,
+          children: presentContexts
+              .map((m) => Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          color: m.color,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        m.label,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ],
+                  ))
+              .toList(),
+        ),
+      ],
+    );
+  }
+
   Widget _buildSugarStatsCard(ThemeData theme) {
     final normalPercent =
         _sugarTotal > 0 ? (_sugarInNormal / _sugarTotal * 100).round() : 0;
@@ -5621,9 +5876,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('${_avgCalories.round()}',
                     style: const TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.orange)),
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.orange)),
               ],
             ),
             const SizedBox(height: 12),
@@ -5655,8 +5910,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('$goalPercent%',
                     style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: goalPercent >= 70 ? Colors.green : Colors.orange)),
+                        fontWeight: FontWeight.bold,
+                        color: goalPercent >= 70 ? Colors.green : Colors.orange)),
               ],
             ),
           ],
@@ -5672,6 +5927,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     final maxY = (yMax * 1.15).ceilToDouble();
     final xInterval =
         (_calorieMaxDays / 6).ceilToDouble().clamp(1.0, double.infinity);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -5682,9 +5938,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
           child: LineChart(
             LineChartData(
               gridData: FlGridData(
-                show: true,
-                drawHorizontalLine: true,
-                drawVerticalLine: false),
+                  show: true,
+                  drawHorizontalLine: true,
+                  drawVerticalLine: false),
               titlesData: FlTitlesData(
                 leftTitles: AxisTitles(
                   sideTitles: SideTitles(
@@ -6552,14 +6808,21 @@ import 'screens/food_screen.dart';
 import 'screens/medication_screen.dart';
 import 'screens/summary_screen.dart';
 import 'screens/settings_screen.dart';
-import 'services/sync_service.dart';
-import 'config.dart';
+import 'services/local_food_service.dart';
 import 'utils/theme_manager.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await initializeDateFormatting('ru', null);
   await ThemeManager.instance.load();
+
+  // Копируем базу продуктов из assets при первом запуске
+  try {
+    await LocalFoodService().copyDatabaseFromAssets();
+  } catch (e) {
+    debugPrint('Ошибка копирования базы: $e');
+  }
+
   runApp(const SugarFoodApp());
 }
 
@@ -6601,34 +6864,6 @@ class MainTabsScreen extends StatefulWidget {
 
 class _MainTabsScreenState extends State<MainTabsScreen> {
   int _selectedIndex = 0;
-  SyncService? _syncService;
-
-  @override
-  void initState() {
-    super.initState();
-    _initSyncAsync();
-  }
-
-  void _initSyncAsync() {
-    Future(() async {
-      try {
-        final syncService = SyncService(
-          baseUrl: AppConfig.serverBaseUrl,
-          token: AppConfig.syncToken,
-        );
-        await syncService.startPeriodicSync();
-        if (mounted) setState(() => _syncService = syncService);
-      } catch (e) {
-        print('Ошибка инициализации синхронизации: $e');
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _syncService?.stopSync();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -6645,11 +6880,11 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _selectedIndex,
-        onDestinationSelected: (index) => setState(() => _selectedIndex = index),
+        onDestinationSelected: (i) => setState(() => _selectedIndex = i),
         destinations: const [
           NavigationDestination(
-            icon: Icon(Icons.monitor_heart_outlined),
-            selectedIcon: Icon(Icons.monitor_heart),
+            icon: Icon(Icons.bloodtype_outlined),
+            selectedIcon: Icon(Icons.bloodtype),
             label: 'Сахар',
           ),
           NavigationDestination(
@@ -6663,8 +6898,8 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
             label: 'Лекарства',
           ),
           NavigationDestination(
-            icon: Icon(Icons.today_outlined),
-            selectedIcon: Icon(Icons.today),
+            icon: Icon(Icons.analytics_outlined),
+            selectedIcon: Icon(Icons.analytics),
             label: 'Сводка',
           ),
           NavigationDestination(
@@ -6719,7 +6954,7 @@ class DatabaseHelper {
   Future<Database> _initDatabase() async {
     final dbPath = await sqflite.getDatabasesPath();
     final path = join(dbPath, _dbName);
-    return openDatabase(path, version: 16, onCreate: _onCreate, onUpgrade: _onUpgrade);
+    return openDatabase(path, version: 17, onCreate: _onCreate, onUpgrade: _onUpgrade);
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -6779,6 +7014,9 @@ class DatabaseHelper {
       try { await db.execute('ALTER TABLE manual_products ADD COLUMN server_id INTEGER'); } catch (_) {}
       try { await db.execute('ALTER TABLE manual_products ADD COLUMN synced INTEGER DEFAULT 0'); } catch (_) {}
       await _deduplicateSugar(db);
+    }
+    if (oldVersion < 17) {
+      try { await db.execute('ALTER TABLE manual_products ADD COLUMN gi INTEGER'); } catch (_) {}
     }
   }
 
@@ -6865,7 +7103,7 @@ class DatabaseHelper {
 
   Future<void> _createManualProductTable(Database db) async {
     await db.execute(
-      'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, last_used_at TEXT, use_count INTEGER DEFAULT 0, synced INTEGER DEFAULT 0, server_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
+      'CREATE TABLE IF NOT EXISTS manual_products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kcal REAL DEFAULT 0, proteins REAL DEFAULT 0, fats REAL DEFAULT 0, carbs REAL DEFAULT 0, sugars REAL DEFAULT 0, gi INTEGER, last_used_at TEXT, use_count INTEGER DEFAULT 0, synced INTEGER DEFAULT 0, server_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   }
 
   Future<void> _createProductUsageTable(Database db) async {
@@ -7050,12 +7288,14 @@ class DatabaseHelper {
     final db = await database;
     final results = await db.query('manual_products', orderBy: 'name ASC');
     return results.map((m) => FoodProduct(
-      id: m['id'] as int?, name: m['name'] as String,
+      id: m['id'] as int?,
+      name: m['name'] as String,
       calories100g: (m['kcal'] as num?)?.toDouble(),
       proteins100g: (m['proteins'] as num?)?.toDouble(),
       fats100g: (m['fats'] as num?)?.toDouble(),
       carbs100g: (m['carbs'] as num?)?.toDouble(),
       sugar100g: (m['sugars'] as num?)?.toDouble(),
+      gi: m['gi'] as int?,
       isManual: true,
     )).toList();
   }
@@ -7063,9 +7303,13 @@ class DatabaseHelper {
   Future<int> insertManualProduct(FoodProduct product) async {
     final db = await database;
     final id = await db.insert('manual_products', {
-      'name': product.name, 'kcal': product.calories100g ?? 0,
-      'proteins': product.proteins100g ?? 0, 'fats': product.fats100g ?? 0,
-      'carbs': product.carbs100g ?? 0, 'sugars': product.sugar100g ?? 0,
+      'name': product.name,
+      'kcal': product.calories100g ?? 0,
+      'proteins': product.proteins100g ?? 0,
+      'fats': product.fats100g ?? 0,
+      'carbs': product.carbs100g ?? 0,
+      'sugars': product.sugar100g ?? 0,
+      'gi': product.gi,
       'synced': 0,
     });
     notifyChanges();
@@ -7075,9 +7319,13 @@ class DatabaseHelper {
   Future<int> updateManualProduct(FoodProduct product, int id) async {
     final db = await database;
     final res = await db.update('manual_products', {
-      'name': product.name, 'kcal': product.calories100g ?? 0,
-      'proteins': product.proteins100g ?? 0, 'fats': product.fats100g ?? 0,
-      'carbs': product.carbs100g ?? 0, 'sugars': product.sugar100g ?? 0,
+      'name': product.name,
+      'kcal': product.calories100g ?? 0,
+      'proteins': product.proteins100g ?? 0,
+      'fats': product.fats100g ?? 0,
+      'carbs': product.carbs100g ?? 0,
+      'sugars': product.sugar100g ?? 0,
+      'gi': product.gi,
       'synced': 0,
     }, where: 'id = ?', whereArgs: [id]);
     notifyChanges();
@@ -7095,12 +7343,14 @@ class DatabaseHelper {
     final db = await database;
     final results = await db.query('manual_products', where: 'name LIKE ?', whereArgs: ['%$query%'], limit: 20);
     return results.map((m) => FoodProduct(
-      id: m['id'] as int?, name: m['name'] as String,
+      id: m['id'] as int?,
+      name: m['name'] as String,
       calories100g: (m['kcal'] as num?)?.toDouble(),
       proteins100g: (m['proteins'] as num?)?.toDouble(),
       fats100g: (m['fats'] as num?)?.toDouble(),
       carbs100g: (m['carbs'] as num?)?.toDouble(),
       sugar100g: (m['sugars'] as num?)?.toDouble(),
+      gi: m['gi'] as int?,
       isManual: true,
     )).toList();
   }
@@ -7418,7 +7668,8 @@ class DatabaseHelper {
       if (existing.isNotEmpty) {
         await db.update('manual_products', {
           'name': data['name'], 'kcal': data['kcal'], 'proteins': data['proteins'],
-          'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'], 'synced': 1,
+          'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'],
+          'gi': data['gi'], 'synced': 1,
         }, where: 'id = ?', whereArgs: [existing.first['id']]);
         return;
       }
@@ -7429,7 +7680,8 @@ class DatabaseHelper {
       if (byName.isNotEmpty) {
         await db.update('manual_products', {
           'kcal': data['kcal'], 'proteins': data['proteins'], 'fats': data['fats'],
-          'carbs': data['carbs'], 'sugars': data['sugars'], 'server_id': serverId, 'synced': 1,
+          'carbs': data['carbs'], 'sugars': data['sugars'], 'gi': data['gi'],
+          'server_id': serverId, 'synced': 1,
         }, where: 'id = ?', whereArgs: [byName.first['id']]);
         return;
       }
@@ -7437,7 +7689,7 @@ class DatabaseHelper {
     await db.insert('manual_products', {
       'name': name, 'kcal': data['kcal'], 'proteins': data['proteins'],
       'fats': data['fats'], 'carbs': data['carbs'], 'sugars': data['sugars'],
-      'server_id': serverId, 'synced': 1,
+      'gi': data['gi'], 'server_id': serverId, 'synced': 1,
     });
   }
 
@@ -7882,10 +8134,6 @@ class SearchResult {
 class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   final LocalFoodService _localService = LocalFoodService();
   final DatabaseHelper _db = DatabaseHelper.instance;
-  Timer? _debounce;
-  String _debouncedQuery = '';
-  final ValueNotifier<Future<SearchResult>?> _searchNotifier =
-      ValueNotifier<Future<SearchResult>?>(null);
 
   @override
   String get searchFieldLabel => 'Поиск продуктов...';
@@ -7897,41 +8145,22 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
   List<Widget>? buildActions(BuildContext context) {
     return [
       if (query.isNotEmpty)
-        IconButton(icon: const Icon(Icons.clear), onPressed: () => query = ''),
+        IconButton(
+          icon: const Icon(Icons.clear),
+          onPressed: () {
+            query = '';
+            showSuggestions(context);
+          },
+        ),
     ];
   }
 
   @override
   Widget? buildLeading(BuildContext context) {
     return IconButton(
-        icon: const Icon(Icons.arrow_back),
-        onPressed: () => close(context, null));
-  }
-
-  @override
-  Widget buildResults(BuildContext context) {
-    if (query.isNotEmpty) {
-      _debounce?.cancel();
-      _debouncedQuery = query;
-      _searchNotifier.value = _searchProducts(query);
-    }
-    return _buildSearchView(context);
-  }
-
-  @override
-  Widget buildSuggestions(BuildContext context) {
-    if (query.isEmpty) {
-      _debouncedQuery = '';
-      _searchNotifier.value = _loadRecentAndPopular();
-      return _buildSearchView(context);
-    }
-    _debounce?.cancel();
-    final currentQuery = query;
-    if (_debouncedQuery != currentQuery) {
-      _debouncedQuery = currentQuery;
-      _searchNotifier.value = _searchProducts(currentQuery);
-    }
-    return _buildSearchView(context);
+      icon: const Icon(Icons.arrow_back),
+      onPressed: () => close(context, null),
+    );
   }
 
   FoodProduct _fromUsage(Map<String, dynamic> m) => FoodProduct(
@@ -7950,158 +8179,243 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     try {
       recent = (await _db.getRecentProducts(limit: 10)).map(_fromUsage).toList();
     } catch (e) {
-      print('[Search] getRecentProducts error: $e');
+      debugPrint('[Search] getRecentProducts error: $e');
     }
     try {
       popular = (await _db.getPopularProducts(limit: 10)).map(_fromUsage).toList();
     } catch (e) {
-      print('[Search] getPopularProducts error: $e');
+      debugPrint('[Search] getPopularProducts error: $e');
     }
     return SearchResult(
-        products: [], recentProducts: recent, popularProducts: popular);
+      products: [],
+      recentProducts: recent,
+      popularProducts: popular,
+    );
   }
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
-    
-    // Поиск в локальной базе продуктов
+
     try {
       final available = await _localService.isDbAvailable();
-      print('[Search] База продуктов доступна: $available');
       if (available) {
         final localResults = await _localService.searchProducts(query);
-        print('[Search] Найдено в локальной БД: ${localResults.length}');
         allProducts.addAll(localResults);
+        debugPrint('[Search] Найдено в локальной БД: ${localResults.length}');
       }
     } catch (e, stack) {
-      print('❌ [Search] ОШИБКА поиска в локальной БД: $e');
-      print('❌ [Search] StackTrace: $stack');
+      debugPrint('[Search] Ошибка поиска в локальной БД: $e');
+      debugPrint('[Search] Stack: $stack');
     }
-    
-    // Поиск среди ручных продуктов
+
     try {
       final manualResults = await _db.searchManualProducts(query);
-      print('[Search] Найдено ручных продуктов: ${manualResults.length}');
       allProducts.addAll(manualResults);
+      debugPrint('[Search] Найдено ручных продуктов: ${manualResults.length}');
     } catch (e) {
-      print('[Search] searchManualProducts error: $e');
+      debugPrint('[Search] searchManualProducts error: $e');
     }
-    
+
     return SearchResult(products: allProducts);
   }
 
-  Widget _buildSearchView(BuildContext context) {
-    return ValueListenableBuilder<Future<SearchResult>?>(
-      valueListenable: _searchNotifier,
-      builder: (context, future, _) {
-        if (future == null) {
+  @override
+  Widget buildSuggestions(BuildContext context) {
+    final q = query.trim();
+
+    if (q.isEmpty) {
+      return FutureBuilder<SearchResult>(
+        future: _loadRecentAndPopular(),
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (snapshot.hasError) {
+            return Center(child: Text('Ошибка: ${snapshot.error}'));
+          }
+          final result = snapshot.data!;
+          final recent = result.recentProducts;
+          final popular = result.popularProducts;
+
+          if (recent.isEmpty && popular.isEmpty) {
+            return _buildEmptyView(context);
+          }
+
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              if (recent.isNotEmpty) ...[
+                Text('Последние', style: Theme.of(context).textTheme.titleSmall),
+                const SizedBox(height: 8),
+                ...recent.map((p) => _buildProductTile(context, p)),
+                const SizedBox(height: 16),
+              ],
+              if (popular.isNotEmpty) ...[
+                Text('Популярные', style: Theme.of(context).textTheme.titleSmall),
+                const SizedBox(height: 8),
+                ...popular.map((p) => _buildProductTile(context, p)),
+              ],
+            ],
+          );
+        },
+      );
+    }
+
+    return FutureBuilder<SearchResult>(
+      future: _searchProducts(q),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
         }
-        return FutureBuilder<SearchResult>(
-          future: future,
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            if (snapshot.hasError) {
-              return Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(
-                      'Ошибка загрузки списков:\n${snapshot.error}',
-                      textAlign: TextAlign.center),
-                ),
-              );
-            }
-            final result = snapshot.data;
-            if (result == null) return _buildEmptyView(context);
-            if (result.products.isNotEmpty) return _buildResultsList(result.products);
-            if (_debouncedQuery.isEmpty) return _buildRecentAndPopular(context, result);
-            return _buildEmptyView(context);
+        if (snapshot.hasError) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text('Ошибка загрузки: ${snapshot.error}', textAlign: TextAlign.center),
+            ),
+          );
+        }
+        final result = snapshot.data!;
+        final products = result.products;
+
+        if (products.isEmpty) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                'Ничего не найдено по запросу "$q"',
+                style: const TextStyle(color: Colors.grey),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          );
+        }
+
+        return ListView.builder(
+          itemCount: products.length,
+          itemBuilder: (context, index) {
+            return _buildProductTile(context, products[index]);
           },
         );
       },
     );
   }
 
-  Widget _buildRecentAndPopular(BuildContext context, SearchResult result) {
-    final recent = result.recentProducts;
-    final popular = result.popularProducts;
-    if (recent.isEmpty && popular.isEmpty) return _buildEmptyView(context);
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        if (recent.isNotEmpty) ...[
-          Text('Последние', style: Theme.of(context).textTheme.titleSmall),
-          const SizedBox(height: 8),
-          ...recent.map((p) => _buildProductTile(context, p)),
-          const SizedBox(height: 16),
-        ],
-        if (popular.isNotEmpty) ...[
-          Text('Популярные', style: Theme.of(context).textTheme.titleSmall),
-          const SizedBox(height: 8),
-          ...popular.map((p) => _buildProductTile(context, p)),
-        ],
-      ],
-    );
+  @override
+  Widget buildResults(BuildContext context) => buildSuggestions(context);
+
+  /// Определяет цвет ГИ
+  Color _getGiColor(int gi) {
+    if (gi <= 55) return Colors.green;
+    if (gi <= 70) return Colors.orange;
+    return Colors.red;
   }
 
+  /// Плитка продукта с новой разметкой
   Widget _buildProductTile(BuildContext context, FoodProduct product) {
-    final kcal = product.calories100g;
-    final hasData = kcal != null && kcal > 0;
-    final sub = hasData
-        ? '${kcal.toStringAsFixed(0)} ккал · '
-            'Б${(product.proteins100g ?? 0).toStringAsFixed(1)} '
-            'Ж${(product.fats100g ?? 0).toStringAsFixed(1)} '
-            'У${(product.carbs100g ?? 0).toStringAsFixed(1)}'
-        : 'Нет данных КБЖУ';
+    final gi = product.gi;
+    final giColor = gi != null ? _getGiColor(gi) : null;
+    final isCalculated = product.giSource == 'calculated';
+
     return ListTile(
-      title: Text(product.name),
-      subtitle: Text(sub,
-          style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
-      trailing: hasData
-          ? Text('${kcal.toStringAsFixed(0)}',
-              style: TextStyle(color: Colors.orange.shade700, fontSize: 12))
-          : null,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      title: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Text(
+              product.name,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (gi != null)
+            Container(
+              margin: const EdgeInsets.only(left: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: giColor!.withOpacity(0.15),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: isCalculated 
+                      ? Colors.grey.shade400 
+                      : giColor.withOpacity(0.5),
+                  width: isCalculated ? 1.5 : 1,
+                  style: isCalculated ? BorderStyle.solid : BorderStyle.solid,
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'ГИ',
+                    style: TextStyle(
+                      color: isCalculated ? Colors.grey.shade600 : giColor,
+                      fontSize: 9,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    '$gi',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: isCalculated ? Colors.grey.shade700 : giColor,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      height: 1.1,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+      subtitle: Padding(
+        padding: const EdgeInsets.only(top: 2),
+        child: Text(
+          '${product.calories100g?.toStringAsFixed(0) ?? '0'} ккал · '
+          'Б:${product.proteins100g?.toStringAsFixed(1) ?? '0'} '
+          'Ж:${product.fats100g?.toStringAsFixed(1) ?? '0'} '
+          'У:${product.carbs100g?.toStringAsFixed(1) ?? '0'}',
+          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+        ),
+      ),
       onTap: () => close(context, product),
     );
   }
 
   Widget _buildEmptyView(BuildContext context) {
     return Center(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        const Icon(Icons.search_off, size: 64, color: Colors.grey),
-        const SizedBox(height: 16),
-        const Text('Списки пусты'),
-        const SizedBox(height: 8),
-        const Text('Добавьте продукты через поиск — они появятся здесь',
-            style: TextStyle(color: Colors.grey)),
-      ]),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.search_off, size: 64, color: Colors.grey),
+          const SizedBox(height: 16),
+          const Text('Списки пусты'),
+          const SizedBox(height: 8),
+          const Text(
+            'Добавьте продукты через поиск — они появятся здесь',
+            style: TextStyle(color: Colors.grey),
+            textAlign: TextAlign.center,
+          ),
+        ],
+      ),
     );
   }
+}
 
-  ListView _buildResultsList(List<FoodProduct> products) {
-    return ListView.builder(
-      itemCount: products.length,
-      itemBuilder: (context, index) {
-        final product = products[index];
-        return ListTile(
-          title: Text(product.name),
-          subtitle: product.isManual
-              ? Text('Ручной',
-                  style: TextStyle(
-                      color: Colors.deepPurple.shade400, fontSize: 12))
-              : (product.brands != null && product.brands!.isNotEmpty
-                  ? Text(product.brands!,
-                      style: const TextStyle(color: Colors.grey, fontSize: 12))
-                  : null),
-          trailing:
-              Text('${product.calories100g?.toStringAsFixed(0) ?? "?"} ккал'),
-          onTap: () => close(context, product),
-        );
-      },
-    );
-  }
+
+
+========================================================
+ФАЙЛ: /home/fagot/sugar-food-app/lib/widgets/search_result.dart
+========================================================
+import '../models/food_product.dart';
+
+class SearchResult {
+  final List<FoodProduct> products;
+  final bool isFromFallback;
+  SearchResult({required this.products, this.isFromFallback = false});
 }
 
 
@@ -8302,8 +8616,6 @@ class FoodProduct {
   final String? brands;
   final bool isManual;
   final Map<String, dynamic>? raw;
-
-  // Новые поля
   final String? countries;
   final String? ingredients;
   final String? categories;
@@ -8327,6 +8639,8 @@ class FoodProduct {
   final String? states;
   final String? additives;
   final double? glycemicIndex;
+  final int? gi;
+  final String? giSource;
 
   FoodProduct({
     this.id,
@@ -8363,6 +8677,8 @@ class FoodProduct {
     this.states,
     this.additives,
     this.glycemicIndex,
+    this.gi,
+    this.giSource,
   });
 
   factory FoodProduct.fromJson(Map<String, dynamic> json) {
@@ -8391,67 +8707,187 @@ class FoodProduct {
       countries: json['countries'] as String?,
       ingredients: json['ingredients'] as String?,
       categories: json['categories'] as String?,
-      fiber100g: (json['fiber100g'] as num?)?.toDouble() ?? (json['fiber'] as num?)?.toDouble(),
-      salt100g: (json['salt100g'] as num?)?.toDouble() ?? (json['salt'] as num?)?.toDouble(),
-      polyols100g: (json['polyols100g'] as num?)?.toDouble() ?? (json['polyols'] as num?)?.toDouble(),
-      sorbitol100g: (json['sorbitol100g'] as num?)?.toDouble() ?? (json['sorbitol'] as num?)?.toDouble(),
-      maltitol100g: (json['maltitol100g'] as num?)?.toDouble() ?? (json['maltitol'] as num?)?.toDouble(),
-      isomalt100g: (json['isomalt100g'] as num?)?.toDouble() ?? (json['isomalt'] as num?)?.toDouble(),
-      erythritol100g: (json['erythritol100g'] as num?)?.toDouble() ?? (json['erythritol'] as num?)?.toDouble(),
-      starch100g: (json['starch100g'] as num?)?.toDouble() ?? (json['starch'] as num?)?.toDouble(),
-      addedSugars100g: (json['addedSugars100g'] as num?)?.toDouble() ?? (json['added_sugars'] as num?)?.toDouble(),
-      sucrose100g: (json['sucrose100g'] as num?)?.toDouble() ?? (json['sucrose'] as num?)?.toDouble(),
-      glucose100g: (json['glucose100g'] as num?)?.toDouble() ?? (json['glucose'] as num?)?.toDouble(),
-      fructose100g: (json['fructose100g'] as num?)?.toDouble() ?? (json['fructose'] as num?)?.toDouble(),
-      lactose100g: (json['lactose100g'] as num?)?.toDouble() ?? (json['lactose'] as num?)?.toDouble(),
-      maltose100g: (json['maltose100g'] as num?)?.toDouble() ?? (json['maltose'] as num?)?.toDouble(),
-      maltodextrins100g: (json['maltodextrins100g'] as num?)?.toDouble() ?? (json['maltodextrins'] as num?)?.toDouble(),
+      fiber100g: (json['fiber100g'] as num?)?.toDouble() ??
+          (json['fiber'] as num?)?.toDouble(),
+      salt100g: (json['salt100g'] as num?)?.toDouble() ??
+          (json['salt'] as num?)?.toDouble(),
+      polyols100g: (json['polyols100g'] as num?)?.toDouble() ??
+          (json['polyols'] as num?)?.toDouble(),
+      sorbitol100g: (json['sorbitol100g'] as num?)?.toDouble() ??
+          (json['sorbitol'] as num?)?.toDouble(),
+      maltitol100g: (json['maltitol100g'] as num?)?.toDouble() ??
+          (json['maltitol'] as num?)?.toDouble(),
+      isomalt100g: (json['isomalt100g'] as num?)?.toDouble() ??
+          (json['isomalt'] as num?)?.toDouble(),
+      erythritol100g: (json['erythritol100g'] as num?)?.toDouble() ??
+          (json['erythritol'] as num?)?.toDouble(),
+      starch100g: (json['starch100g'] as num?)?.toDouble() ??
+          (json['starch'] as num?)?.toDouble(),
+      addedSugars100g: (json['addedSugars100g'] as num?)?.toDouble() ??
+          (json['added_sugars'] as num?)?.toDouble(),
+      sucrose100g: (json['sucrose100g'] as num?)?.toDouble() ??
+          (json['sucrose'] as num?)?.toDouble(),
+      glucose100g: (json['glucose100g'] as num?)?.toDouble() ??
+          (json['glucose'] as num?)?.toDouble(),
+      fructose100g: (json['fructose100g'] as num?)?.toDouble() ??
+          (json['fructose'] as num?)?.toDouble(),
+      lactose100g: (json['lactose100g'] as num?)?.toDouble() ??
+          (json['lactose'] as num?)?.toDouble(),
+      maltose100g: (json['maltose100g'] as num?)?.toDouble() ??
+          (json['maltose'] as num?)?.toDouble(),
+      maltodextrins100g: (json['maltodextrins100g'] as num?)?.toDouble() ??
+          (json['maltodextrins'] as num?)?.toDouble(),
       servingSize: json['serving_size'] as String?,
       servingQuantity: (json['serving_quantity'] as num?)?.toDouble(),
       states: json['states'] as String?,
       additives: json['additives'] as String?,
-      glycemicIndex: (json['glycemicIndex'] as num?)?.toDouble() ?? (json['glycemic_index'] as num?)?.toDouble(),
+      glycemicIndex: (json['glycemicIndex'] as num?)?.toDouble() ??
+          (json['glycemic_index'] as num?)?.toDouble(),
+      gi: json['gi'] as int?,
+      giSource: json['gi_source'] as String?,
     );
   }
 
+  factory FoodProduct.fromMap(Map<String, dynamic> map) {
+    return FoodProduct(
+      id: map['catalog_id'] as int?,
+      name: (map['name'] as String?)?.trim() ?? 'Без названия',
+      calories100g: _toDouble(map['cals']),
+      proteins100g: _toDouble(map['prot']),
+      fats100g: _toDouble(map['fats']),
+      carbs100g: _toDouble(map['carb']),
+      sugar100g: _toDouble(map['sugar']),
+      brands: map['brands'] as String?,
+      gi: map['gi'] as int?,
+      giSource: map['gi_source'] as String?,
+    );
+  }
+
+  static double? _toDouble(dynamic v) {
+    if (v == null) return null;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString());
+  }
+
   Map<String, dynamic> toJson() => {
-    if (id != null) 'id': id,
-    'name': name,
-    if (barcode != null) 'barcode': barcode,
-    if (calories100g != null) 'calories100g': calories100g,
-    if (proteins100g != null) 'proteins100g': proteins100g,
-    if (fats100g != null) 'fats100g': fats100g,
-    if (carbs100g != null) 'carbs100g': carbs100g,
-    if (sugar100g != null) 'sugar100g': sugar100g,
-    if (brands != null) 'brands': brands,
-    'is_manual': isManual ? 1 : 0,
-    if (countries != null) 'countries': countries,
-    if (ingredients != null) 'ingredients': ingredients,
-    if (categories != null) 'categories': categories,
-    if (fiber100g != null) 'fiber100g': fiber100g,
-    if (salt100g != null) 'salt100g': salt100g,
-    if (polyols100g != null) 'polyols100g': polyols100g,
-    if (sorbitol100g != null) 'sorbitol100g': sorbitol100g,
-    if (maltitol100g != null) 'maltitol100g': maltitol100g,
-    if (isomalt100g != null) 'isomalt100g': isomalt100g,
-    if (erythritol100g != null) 'erythritol100g': erythritol100g,
-    if (starch100g != null) 'starch100g': starch100g,
-    if (addedSugars100g != null) 'addedSugars100g': addedSugars100g,
-    if (sucrose100g != null) 'sucrose100g': sucrose100g,
-    if (glucose100g != null) 'glucose100g': glucose100g,
-    if (fructose100g != null) 'fructose100g': fructose100g,
-    if (lactose100g != null) 'lactose100g': lactose100g,
-    if (maltose100g != null) 'maltose100g': maltose100g,
-    if (maltodextrins100g != null) 'maltodextrins100g': maltodextrins100g,
-    if (servingSize != null) 'serving_size': servingSize,
-    if (servingQuantity != null) 'serving_quantity': servingQuantity,
-    if (states != null) 'states': states,
-    if (additives != null) 'additives': additives,
-    if (glycemicIndex != null) 'glycemic_index': glycemicIndex,
-  };
+        if (id != null) 'id': id,
+        'name': name,
+        if (barcode != null) 'barcode': barcode,
+        if (calories100g != null) 'calories100g': calories100g,
+        if (proteins100g != null) 'proteins100g': proteins100g,
+        if (fats100g != null) 'fats100g': fats100g,
+        if (carbs100g != null) 'carbs100g': carbs100g,
+        if (sugar100g != null) 'sugar100g': sugar100g,
+        if (brands != null) 'brands': brands,
+        'is_manual': isManual ? 1 : 0,
+        if (countries != null) 'countries': countries,
+        if (ingredients != null) 'ingredients': ingredients,
+        if (categories != null) 'categories': categories,
+        if (fiber100g != null) 'fiber100g': fiber100g,
+        if (salt100g != null) 'salt100g': salt100g,
+        if (polyols100g != null) 'polyols100g': polyols100g,
+        if (sorbitol100g != null) 'sorbitol100g': sorbitol100g,
+        if (maltitol100g != null) 'maltitol100g': maltitol100g,
+        if (isomalt100g != null) 'isomalt100g': isomalt100g,
+        if (erythritol100g != null) 'erythritol100g': erythritol100g,
+        if (starch100g != null) 'starch100g': starch100g,
+        if (addedSugars100g != null) 'addedSugars100g': addedSugars100g,
+        if (sucrose100g != null) 'sucrose100g': sucrose100g,
+        if (glucose100g != null) 'glucose100g': glucose100g,
+        if (fructose100g != null) 'fructose100g': fructose100g,
+        if (lactose100g != null) 'lactose100g': lactose100g,
+        if (maltose100g != null) 'maltose100g': maltose100g,
+        if (maltodextrins100g != null)
+          'maltodextrins100g': maltodextrins100g,
+        if (servingSize != null) 'serving_size': servingSize,
+        if (servingQuantity != null) 'serving_quantity': servingQuantity,
+        if (states != null) 'states': states,
+        if (additives != null) 'additives': additives,
+        if (glycemicIndex != null) 'glycemic_index': glycemicIndex,
+        if (gi != null) 'gi': gi,
+        if (giSource != null) 'gi_source': giSource,
+      };
+
+  FoodProduct copyWith({
+    int? id,
+    String? name,
+    String? barcode,
+    double? calories100g,
+    double? proteins100g,
+    double? fats100g,
+    double? carbs100g,
+    double? sugar100g,
+    String? brands,
+    bool? isManual,
+    Map<String, dynamic>? raw,
+    String? countries,
+    String? ingredients,
+    String? categories,
+    double? fiber100g,
+    double? salt100g,
+    double? polyols100g,
+    double? sorbitol100g,
+    double? maltitol100g,
+    double? isomalt100g,
+    double? erythritol100g,
+    double? starch100g,
+    double? addedSugars100g,
+    double? sucrose100g,
+    double? glucose100g,
+    double? fructose100g,
+    double? lactose100g,
+    double? maltose100g,
+    double? maltodextrins100g,
+    String? servingSize,
+    double? servingQuantity,
+    String? states,
+    String? additives,
+    double? glycemicIndex,
+    int? gi,
+    String? giSource,
+  }) =>
+      FoodProduct(
+        id: id ?? this.id,
+        name: name ?? this.name,
+        barcode: barcode ?? this.barcode,
+        calories100g: calories100g ?? this.calories100g,
+        proteins100g: proteins100g ?? this.proteins100g,
+        fats100g: fats100g ?? this.fats100g,
+        carbs100g: carbs100g ?? this.carbs100g,
+        sugar100g: sugar100g ?? this.sugar100g,
+        brands: brands ?? this.brands,
+        isManual: isManual ?? this.isManual,
+        raw: raw ?? this.raw,
+        countries: countries ?? this.countries,
+        ingredients: ingredients ?? this.ingredients,
+        categories: categories ?? this.categories,
+        fiber100g: fiber100g ?? this.fiber100g,
+        salt100g: salt100g ?? this.salt100g,
+        polyols100g: polyols100g ?? this.polyols100g,
+        sorbitol100g: sorbitol100g ?? this.sorbitol100g,
+        maltitol100g: maltitol100g ?? this.maltitol100g,
+        isomalt100g: isomalt100g ?? this.isomalt100g,
+        erythritol100g: erythritol100g ?? this.erythritol100g,
+        starch100g: starch100g ?? this.starch100g,
+        addedSugars100g: addedSugars100g ?? this.addedSugars100g,
+        sucrose100g: sucrose100g ?? this.sucrose100g,
+        glucose100g: glucose100g ?? this.glucose100g,
+        fructose100g: fructose100g ?? this.fructose100g,
+        lactose100g: lactose100g ?? this.lactose100g,
+        maltose100g: maltose100g ?? this.maltose100g,
+        maltodextrins100g: maltodextrins100g ?? this.maltodextrins100g,
+        servingSize: servingSize ?? this.servingSize,
+        servingQuantity: servingQuantity ?? this.servingQuantity,
+        states: states ?? this.states,
+        additives: additives ?? this.additives,
+        glycemicIndex: glycemicIndex ?? this.glycemicIndex,
+        gi: gi ?? this.gi,
+        giSource: giSource ?? this.giSource,
+      );
 
   @override
-  String toString() => 'FoodProduct($name, ${calories100g ?? 0} kcal/100g, brands=$brands)';
+  String toString() =>
+      'FoodProduct($name, ${calories100g ?? 0} kcal/100g, brands=$brands, gi=$gi)';
 }
 
 

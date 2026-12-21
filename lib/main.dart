@@ -5,14 +5,21 @@ import 'screens/food_screen.dart';
 import 'screens/medication_screen.dart';
 import 'screens/summary_screen.dart';
 import 'screens/settings_screen.dart';
-import 'services/sync_service.dart';
-import 'config.dart';
+import 'services/local_food_service.dart';
 import 'utils/theme_manager.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await initializeDateFormatting('ru', null);
   await ThemeManager.instance.load();
+
+  // Копируем базу продуктов из assets при первом запуске
+  try {
+    await LocalFoodService().copyDatabaseFromAssets();
+  } catch (e) {
+    debugPrint('Ошибка копирования базы: $e');
+  }
+
   runApp(const SugarFoodApp());
 }
 
@@ -54,34 +61,6 @@ class MainTabsScreen extends StatefulWidget {
 
 class _MainTabsScreenState extends State<MainTabsScreen> {
   int _selectedIndex = 0;
-  SyncService? _syncService;
-
-  @override
-  void initState() {
-    super.initState();
-    _initSyncAsync();
-  }
-
-  void _initSyncAsync() {
-    Future(() async {
-      try {
-        final syncService = SyncService(
-          baseUrl: AppConfig.serverBaseUrl,
-          token: AppConfig.syncToken,
-        );
-        await syncService.startPeriodicSync();
-        if (mounted) setState(() => _syncService = syncService);
-      } catch (e) {
-        print('Ошибка инициализации синхронизации: $e');
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _syncService?.stopSync();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -98,11 +77,11 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _selectedIndex,
-        onDestinationSelected: (index) => setState(() => _selectedIndex = index),
+        onDestinationSelected: (i) => setState(() => _selectedIndex = i),
         destinations: const [
           NavigationDestination(
-            icon: Icon(Icons.monitor_heart_outlined),
-            selectedIcon: Icon(Icons.monitor_heart),
+            icon: Icon(Icons.bloodtype_outlined),
+            selectedIcon: Icon(Icons.bloodtype),
             label: 'Сахар',
           ),
           NavigationDestination(
@@ -116,8 +95,8 @@ class _MainTabsScreenState extends State<MainTabsScreen> {
             label: 'Лекарства',
           ),
           NavigationDestination(
-            icon: Icon(Icons.today_outlined),
-            selectedIcon: Icon(Icons.today),
+            icon: Icon(Icons.analytics_outlined),
+            selectedIcon: Icon(Icons.analytics),
             label: 'Сводка',
           ),
           NavigationDestination(

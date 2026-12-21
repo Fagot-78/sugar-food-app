@@ -6,6 +6,7 @@ import '../models/food_entry.dart';
 import '../models/meal_entry.dart';
 import '../database/database_helper.dart';
 import '../widgets/food_search_delegate.dart';
+import '../services/local_food_service.dart';
 import 'add_meal_screen.dart';
 
 class FoodScreen extends StatefulWidget {
@@ -17,6 +18,7 @@ class FoodScreen extends StatefulWidget {
 
 class _FoodScreenState extends State<FoodScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
+  final LocalFoodService _localService = LocalFoodService();
   List<MealEntry> _allMeals = [];
   List<FoodEntry> _allFoodEntries = [];
   bool _isLoading = true;
@@ -84,14 +86,12 @@ class _FoodScreenState extends State<FoodScreen> {
       _mealsOn(date).fold(0.0, (s, m) => s + m.totalCalories) +
       _entriesOn(date).fold(0.0, (s, e) => s + e.calories);
 
-  // Пилюля дня: по дневному диапазону
   Color _dayBadgeColor(double cal) {
     if (cal > _maxCalories) return Colors.red.shade400;
     if (cal < _minCalories) return Colors.amber.shade400;
     return Colors.green.shade400;
   }
 
-  // Полоска приёма: по порогу на один приём
   Color _mealBarColor(double cal) {
     if (cal > _caloriePerMeal * 1.5) return Colors.red.shade400;
     if (cal > _caloriePerMeal) return Colors.amber.shade400;
@@ -537,6 +537,7 @@ class _FoodScreenState extends State<FoodScreen> {
         fats100g: result['fats'] as double?,
         carbs100g: result['carbs'] as double?,
         sugar100g: result['sugar'] as double?,
+        gi: result['gi'] as int?,
         isManual: true,
       );
       await _db.updateManualProduct(updated, product.id!);
@@ -572,6 +573,7 @@ class _FoodScreenState extends State<FoodScreen> {
         fats100g: result['fats'] as double?,
         carbs100g: result['carbs'] as double?,
         sugar100g: result['sugar'] as double?,
+        gi: result['gi'] as int?,
         isManual: true,
       );
       await _db.insertManualProduct(product);
@@ -580,13 +582,23 @@ class _FoodScreenState extends State<FoodScreen> {
 
   Future<void> _addFoodEntry(
       BuildContext context, FoodProduct product) async {
-    final grams = await showDialog<double>(
+    // Получаем единицы измерения для продукта
+    final units = product.id != null
+        ? await _localService.getProductUnits(product.id!)
+        : <Map<String, dynamic>>[];
+
+    final result = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (ctx) => _GramsDialog(productName: product.name),
+      builder: (ctx) => _WeightDialogWithUnits(
+        productName: product.name,
+        units: units,
+        initialWeight: 100.0,
+      ),
     );
-    if (grams != null && grams > 0) {
-      final entry =
-          FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
+
+    if (result != null) {
+      final grams = result['grams'] as double;
+      final entry = FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
       await _db.insertFoodEntry(entry);
       await _db.recordProductUsage(
         product.name,
@@ -645,22 +657,34 @@ class _FoodScreenState extends State<FoodScreen> {
   }
 }
 
-class _GramsDialog extends StatefulWidget {
+/// Диалог веса с dropdown единиц измерения
+class _WeightDialogWithUnits extends StatefulWidget {
   final String productName;
+  final List<Map<String, dynamic>> units;
   final double initialWeight;
-  const _GramsDialog({required this.productName, this.initialWeight = 100});
+
+  const _WeightDialogWithUnits({
+    required this.productName,
+    required this.units,
+    this.initialWeight = 100.0,
+  });
 
   @override
-  State<_GramsDialog> createState() => _GramsDialogState();
+  State<_WeightDialogWithUnits> createState() => _WeightDialogWithUnitsState();
 }
 
-class _GramsDialogState extends State<_GramsDialog> {
+class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
   late TextEditingController _c;
+  late String _selectedUnitName;
+  late Map<String, dynamic> _selectedUnit;
   double _currentWeight = 0;
 
   @override
   void initState() {
     super.initState();
+    // Выбираем первую единицу (обычно граммы)
+    _selectedUnit = widget.units.isNotEmpty ? widget.units.first : {'name': 'грамм', 'cals': 0, 'prot': 0, 'fats': 0, 'carb': 0, 'idx': 0, 'unit_type': 'per_gram'};
+    _selectedUnitName = _selectedUnit['name'] ?? 'грамм';
     _currentWeight = widget.initialWeight;
     _c = TextEditingController(text: _currentWeight.toStringAsFixed(0));
     _c.addListener(() {
@@ -682,50 +706,81 @@ class _GramsDialogState extends State<_GramsDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: Text(widget.productName, textAlign: TextAlign.center),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Material(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  shape: const CircleBorder(),
-                  child: IconButton(
-                    icon: const Icon(Icons.remove, size: 28),
-                    onPressed: () => _adjust(-100),
-                  ),
-                ),
-                const SizedBox(width: 16),
-                SizedBox(
-                  width: 120,
-                  child: TextField(
-                    controller: _c,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                        fontSize: 24, fontWeight: FontWeight.bold),
-                    keyboardType: TextInputType.numberWithOptions(decimal: true),
-                    decoration: const InputDecoration(
-                      labelText: 'Вес',
-                      suffixText: 'г',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 16),
-                Material(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  shape: const CircleBorder(),
-                  child: IconButton(
-                    icon: const Icon(Icons.add, size: 28),
-                    onPressed: () => _adjust(100),
-                  ),
-                ),
-              ],
+  Widget build(BuildContext context) {
+    final hasMultipleUnits = widget.units.length > 1;
+    final unitType = _selectedUnit['unit_type'] ?? 'per_gram';
+    final isAbsolute = unitType == 'absolute';
+
+    return AlertDialog(
+      title: Text(widget.productName, textAlign: TextAlign.center),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Dropdown единиц измерения (если их больше одной)
+          if (hasMultipleUnits) ...[
+            DropdownButtonFormField<String>(
+              value: _selectedUnitName,
+              decoration: const InputDecoration(
+                labelText: 'Единица измерения',
+                border: OutlineInputBorder(),
+              ),
+              items: widget.units.map<DropdownMenuItem<String>>((u) {
+                final name = (u['name'] ?? 'грамм').toString();
+                return DropdownMenuItem<String>(value: name, child: Text(name));
+              }).toList(),
+              onChanged: (v) {
+                if (v != null) {
+                  setState(() {
+                    _selectedUnitName = v;
+                    _selectedUnit = widget.units.firstWhere((u) => u['name'] == v, orElse: () => widget.units.first);
+                  });
+                }
+              },
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 16),
+          ],
+          // Поле ввода количества
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Material(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  icon: const Icon(Icons.remove, size: 28),
+                  onPressed: () => _adjust(-1),
+                ),
+              ),
+              const SizedBox(width: 16),
+              SizedBox(
+                width: 120,
+                child: TextField(
+                  controller: _c,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      fontSize: 24, fontWeight: FontWeight.bold),
+                  keyboardType: TextInputType.numberWithOptions(decimal: true),
+                  decoration: InputDecoration(
+                    labelText: 'Количество',
+                    suffixText: isAbsolute ? _selectedUnitName : 'г',
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Material(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  icon: const Icon(Icons.add, size: 28),
+                  onPressed: () => _adjust(1),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // Быстрые кнопки (только для граммов)
+          if (!isAbsolute) ...[
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -743,21 +798,38 @@ class _GramsDialogState extends State<_GramsDialog> {
               ],
             ),
           ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final v = double.tryParse(_c.text);
-              if (v != null && v > 0) Navigator.pop(context, v);
-            },
-            child: const Text('Сохранить'),
-          ),
         ],
-      );
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final v = double.tryParse(_c.text);
+            if (v != null && v > 0) {
+              // Пересчитываем в граммы если единица абсолютная
+              double grams = v;
+              if (isAbsolute) {
+                // Для абсолютных единиц: carb = углеводы на единицу
+                // Нужно пересчитать в граммы на основе carb из idx=0
+                final carbPerUnit = (_selectedUnit['carb'] as num?)?.toDouble() ?? 0;
+                final carbPer100g = widget.units.isNotEmpty 
+                    ? (widget.units.firstWhere((u) => (u['idx'] as int?) == 0, orElse: () => widget.units.first)['carb'] as num?)?.toDouble() ?? 1
+                    : 1;
+                if (carbPer100g > 0) {
+                  grams = (carbPerUnit / carbPer100g) * 100 * v;
+                }
+              }
+              Navigator.pop(context, {'grams': grams, 'unit': _selectedUnitName});
+            }
+          },
+          child: const Text('Сохранить'),
+        ),
+      ],
+    );
+  }
 }
 
 class _ManualProductDialog extends StatefulWidget {
@@ -776,6 +848,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
   final _fatC = TextEditingController();
   final _carbC = TextEditingController();
   final _sugC = TextEditingController();
+  final _giC = TextEditingController();
 
   @override
   void initState() {
@@ -786,6 +859,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
     _fatC.text = widget.existing?.fats100g?.toString() ?? '';
     _carbC.text = widget.existing?.carbs100g?.toString() ?? '';
     _sugC.text = widget.existing?.sugar100g?.toString() ?? '';
+    _giC.text = widget.existing?.gi?.toString() ?? '';
   }
 
   @override
@@ -796,6 +870,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
     _fatC.dispose();
     _carbC.dispose();
     _sugC.dispose();
+    _giC.dispose();
     super.dispose();
   }
 
@@ -842,6 +917,12 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
                   keyboardType: TextInputType.numberWithOptions(decimal: true),
                   decoration: const InputDecoration(labelText: 'Сахар/100г'),
                 ),
+                const SizedBox(height: 8),
+                TextFormField(
+                  controller: _giC,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Гликемический индекс (ГИ)'),
+                ),
               ],
             ),
           ),
@@ -861,6 +942,7 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
                   'fats': _p(_fatC.text),
                   'carbs': _p(_carbC.text),
                   'sugar': _p(_sugC.text),
+                  'gi': int.tryParse(_giC.text),
                 });
               }
             },

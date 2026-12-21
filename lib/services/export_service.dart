@@ -652,28 +652,9 @@ class ExportService {
                         canvas.setLineWidth(0);
                         canvas.drawRect(cx - barW / 2, bottom, barW, h);
                       }
-                      // Значение над столбцом
-                      canvas.drawText(
-                          pw.TextStyle(
-                              font: font,
-                              fontSize: 9,
-                              fontWeight: pw.FontWeight.bold,
-                              color: meta.color),
-                          avg.toStringAsFixed(1),
-                          cx - 20,
-                          barTop + 3,
-                          w: 40,
-                          textAlign: pw.TextAlign.center);
-                      canvas.drawText(
-                          pw.TextStyle(
-                              font: font,
-                              fontSize: 7,
-                              color: PdfColors.grey600),
-                          'n=$count',
-                          cx - 20,
-                          barTop + 15,
-                          w: 40,
-                          textAlign: pw.TextAlign.center);
+                      // Значение над столбцом (отключено из-за несовместимости типов в pdf 3.11.3)
+                      // canvas.drawString(font.font!, 9, avg.toStringAsFixed(1), cx - 15, barTop + 3);
+                      // canvas.drawString(font.font!, 7, 'n=$count', cx - 12, barTop + 15);
                     }
                   },
                 ),
