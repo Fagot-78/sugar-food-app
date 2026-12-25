@@ -11,7 +11,6 @@ import 'add_meal_screen.dart';
 
 class FoodScreen extends StatefulWidget {
   const FoodScreen({super.key});
-
   @override
   State<FoodScreen> createState() => _FoodScreenState();
 }
@@ -25,7 +24,6 @@ class _FoodScreenState extends State<FoodScreen> {
   double _minCalories = 1500;
   double _maxCalories = 2500;
   double _caloriePerMeal = 800;
-
   static const int _maxVisibleProducts = 3;
 
   @override
@@ -50,16 +48,8 @@ class _FoodScreenState extends State<FoodScreen> {
     setState(() => _isLoading = true);
     List<MealEntry> meals = [];
     List<FoodEntry> entries = [];
-    try {
-      meals = await _db.getAllMealEntries();
-    } catch (e) {
-      print('[FoodScreen] ОШИБКА getAllMealEntries: $e');
-    }
-    try {
-      entries = await _db.getFoodEntries();
-    } catch (e) {
-      print('[FoodScreen] ОШИБКА getFoodEntries: $e');
-    }
+    try { meals = await _db.getAllMealEntries(); } catch (e) { print('[FoodScreen] ОШИБКА getAllMealEntries: $e'); }
+    try { entries = await _db.getFoodEntries(); } catch (e) { print('[FoodScreen] ОШИБКА getFoodEntries: $e'); }
     if (mounted) {
       setState(() {
         _allMeals = meals;
@@ -86,6 +76,9 @@ class _FoodScreenState extends State<FoodScreen> {
       _mealsOn(date).fold(0.0, (s, m) => s + m.totalCalories) +
       _entriesOn(date).fold(0.0, (s, e) => s + e.calories);
 
+  double _dayGn(DateTime date) =>
+      _mealsOn(date).fold(0.0, (s, m) => s + m.totalGn);
+
   Color _dayBadgeColor(double cal) {
     if (cal > _maxCalories) return Colors.red.shade400;
     if (cal < _minCalories) return Colors.amber.shade400;
@@ -96,6 +89,32 @@ class _FoodScreenState extends State<FoodScreen> {
     if (cal > _caloriePerMeal * 1.5) return Colors.red.shade400;
     if (cal > _caloriePerMeal) return Colors.amber.shade400;
     return Colors.green.shade400;
+  }
+
+  /// ГН приёма пищи: ≤10 / 11-19 / ≥20
+  Color _gnMealColor(double gn) {
+    if (gn <= 10) return Colors.green.shade700;
+    if (gn <= 19) return Colors.orange.shade700;
+    return Colors.red.shade700;
+  }
+
+  String _gnMealLabel(double gn) {
+    if (gn <= 10) return 'низкая';
+    if (gn <= 19) return 'средняя';
+    return 'высокая';
+  }
+
+  /// ГН за день: ≤80 / 81-119 / ≥120
+  Color _gnDayColor(double gn) {
+    if (gn <= 80) return Colors.green.shade700;
+    if (gn <= 119) return Colors.orange.shade700;
+    return Colors.red.shade700;
+  }
+
+  String _gnDayLabel(double gn) {
+    if (gn <= 80) return 'низкая';
+    if (gn <= 119) return 'средняя';
+    return 'высокая';
   }
 
   @override
@@ -180,9 +199,9 @@ class _FoodScreenState extends State<FoodScreen> {
                                                 : DateFormat('dd.MM.yyyy EEEE',
                                                         'ru')
                                                     .format(date),
-                                            style:
-                                                theme.textTheme.titleMedium
-                                                    ?.copyWith(
+                                            style: theme
+                                                .textTheme.titleMedium
+                                                ?.copyWith(
                                               fontWeight: FontWeight.bold,
                                               color: isToday
                                                   ? theme.colorScheme.primary
@@ -223,7 +242,8 @@ class _FoodScreenState extends State<FoodScreen> {
                 ),
                 if (_mealsOn(today).isNotEmpty ||
                     _entriesOn(today).isNotEmpty)
-                  _buildDailyTotal(theme, _mealsOn(today), _entriesOn(today)),
+                  _buildDailyTotal(
+                      theme, _mealsOn(today), _entriesOn(today)),
               ],
             ),
     );
@@ -236,6 +256,8 @@ class _FoodScreenState extends State<FoodScreen> {
     final visibleProducts = products.take(_maxVisibleProducts).toList();
     final hasMore = products.length > _maxVisibleProducts;
     final hiddenCount = products.length - _maxVisibleProducts;
+    final gn = meal.totalGn;
+    final gnColor = _gnMealColor(gn);
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: InkWell(
@@ -270,8 +292,8 @@ class _FoodScreenState extends State<FoodScreen> {
               const SizedBox(height: 6),
               if (products.isEmpty)
                 Text('Нет продуктов',
-                    style:
-                        TextStyle(color: Colors.grey.shade600, fontSize: 13))
+                    style: TextStyle(
+                        color: Colors.grey.shade600, fontSize: 13))
               else
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -307,6 +329,8 @@ class _FoodScreenState extends State<FoodScreen> {
                   _nutCol('Ж', meal.totalFats.toStringAsFixed(1), Colors.blue),
                   _nutCol('Угл.', meal.totalCarbs.toStringAsFixed(1),
                       Colors.brown),
+                  _nutCol('ГН', gn.toStringAsFixed(0), gnColor,
+                      subtitle: _gnMealLabel(gn)),
                 ],
               ),
             ],
@@ -324,8 +348,8 @@ class _FoodScreenState extends State<FoodScreen> {
         leading: Container(
           width: 4,
           height: 44,
-          decoration:
-              BoxDecoration(color: color, borderRadius: BorderRadius.circular(2)),
+          decoration: BoxDecoration(
+              color: color, borderRadius: BorderRadius.circular(2)),
         ),
         title: Text(entry.product.name,
             maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -350,6 +374,8 @@ class _FoodScreenState extends State<FoodScreen> {
         entries.fold(0.0, (s, e) => s + e.fats);
     final carb = meals.fold(0.0, (s, m) => s + m.totalCarbs) +
         entries.fold(0.0, (s, e) => s + e.carbs);
+    final gn = meals.fold(0.0, (s, m) => s + m.totalGn);
+    final gnColor = _gnDayColor(gn);
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(16, 10, 84, 10),
@@ -368,6 +394,7 @@ class _FoodScreenState extends State<FoodScreen> {
             _totalChip('Б', prot.toStringAsFixed(1), Colors.red),
             _totalChip('Ж', fat.toStringAsFixed(1), Colors.blue),
             _totalChip('Угл.', carb.toStringAsFixed(1), Colors.brown),
+            _totalChip('ГН', gn.toStringAsFixed(0), gnColor),
           ],
         ),
       ),
@@ -385,7 +412,7 @@ class _FoodScreenState extends State<FoodScreen> {
     );
   }
 
-  Widget _nutCol(String label, String value, Color color) {
+  Widget _nutCol(String label, String value, Color color, {String? subtitle}) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -394,6 +421,9 @@ class _FoodScreenState extends State<FoodScreen> {
         Text(value,
             style: TextStyle(
                 fontSize: 16, fontWeight: FontWeight.bold, color: color)),
+        if (subtitle != null)
+          Text(subtitle,
+              style: TextStyle(fontSize: 9, color: color.withOpacity(0.8))),
       ],
     );
   }
@@ -452,7 +482,8 @@ class _FoodScreenState extends State<FoodScreen> {
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: Colors.grey.shade300)),
+                border: Border(
+                    bottom: BorderSide(color: Colors.grey.shade300)),
               ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -489,14 +520,17 @@ class _FoodScreenState extends State<FoodScreen> {
                                 context: context,
                                 builder: (ctx) => AlertDialog(
                                   title: const Text('Удалить продукт?'),
-                                  content: Text('Удалить "${product.name}"?'),
+                                  content:
+                                      Text('Удалить "${product.name}"?'),
                                   actions: [
                                     TextButton(
-                                      onPressed: () => Navigator.pop(ctx, false),
+                                      onPressed: () =>
+                                          Navigator.pop(ctx, false),
                                       child: const Text('Отмена'),
                                     ),
                                     TextButton(
-                                      onPressed: () => Navigator.pop(ctx, true),
+                                      onPressed: () =>
+                                          Navigator.pop(ctx, true),
                                       child: const Text('Удалить'),
                                     ),
                                   ],
@@ -582,11 +616,9 @@ class _FoodScreenState extends State<FoodScreen> {
 
   Future<void> _addFoodEntry(
       BuildContext context, FoodProduct product) async {
-    // Получаем единицы измерения для продукта
     final units = product.id != null
         ? await _localService.getProductUnits(product.id!)
         : <Map<String, dynamic>>[];
-
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => _WeightDialogWithUnits(
@@ -595,10 +627,10 @@ class _FoodScreenState extends State<FoodScreen> {
         initialWeight: 100.0,
       ),
     );
-
     if (result != null) {
       final grams = result['grams'] as double;
-      final entry = FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
+      final entry =
+          FoodEntry(dateTime: DateTime.now(), product: product, grams: grams);
       await _db.insertFoodEntry(entry);
       await _db.recordProductUsage(
         product.name,
@@ -657,18 +689,15 @@ class _FoodScreenState extends State<FoodScreen> {
   }
 }
 
-/// Диалог веса с dropdown единиц измерения
 class _WeightDialogWithUnits extends StatefulWidget {
   final String productName;
   final List<Map<String, dynamic>> units;
   final double initialWeight;
-
   const _WeightDialogWithUnits({
     required this.productName,
     required this.units,
     this.initialWeight = 100.0,
   });
-
   @override
   State<_WeightDialogWithUnits> createState() => _WeightDialogWithUnitsState();
 }
@@ -682,8 +711,9 @@ class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
   @override
   void initState() {
     super.initState();
-    // Выбираем первую единицу (обычно граммы)
-    _selectedUnit = widget.units.isNotEmpty ? widget.units.first : {'name': 'грамм', 'cals': 0, 'prot': 0, 'fats': 0, 'carb': 0, 'idx': 0, 'unit_type': 'per_gram'};
+    _selectedUnit = widget.units.isNotEmpty
+        ? widget.units.first
+        : {'name': 'грамм', 'cals': 0, 'prot': 0, 'fats': 0, 'carb': 0, 'idx': 0, 'unit_type': 'per_gram'};
     _selectedUnitName = _selectedUnit['name'] ?? 'грамм';
     _currentWeight = widget.initialWeight;
     _c = TextEditingController(text: _currentWeight.toStringAsFixed(0));
@@ -710,13 +740,11 @@ class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
     final hasMultipleUnits = widget.units.length > 1;
     final unitType = _selectedUnit['unit_type'] ?? 'per_gram';
     final isAbsolute = unitType == 'absolute';
-
     return AlertDialog(
       title: Text(widget.productName, textAlign: TextAlign.center),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Dropdown единиц измерения (если их больше одной)
           if (hasMultipleUnits) ...[
             DropdownButtonFormField<String>(
               value: _selectedUnitName,
@@ -739,7 +767,6 @@ class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
             ),
             const SizedBox(height: 16),
           ],
-          // Поле ввода количества
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
@@ -757,8 +784,7 @@ class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
                 child: TextField(
                   controller: _c,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(
-                      fontSize: 24, fontWeight: FontWeight.bold),
+                  style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
                   keyboardType: TextInputType.numberWithOptions(decimal: true),
                   decoration: InputDecoration(
                     labelText: 'Количество',
@@ -779,7 +805,6 @@ class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
             ],
           ),
           const SizedBox(height: 12),
-          // Быстрые кнопки (только для граммов)
           if (!isAbsolute) ...[
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -809,13 +834,10 @@ class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
           onPressed: () {
             final v = double.tryParse(_c.text);
             if (v != null && v > 0) {
-              // Пересчитываем в граммы если единица абсолютная
               double grams = v;
               if (isAbsolute) {
-                // Для абсолютных единиц: carb = углеводы на единицу
-                // Нужно пересчитать в граммы на основе carb из idx=0
                 final carbPerUnit = (_selectedUnit['carb'] as num?)?.toDouble() ?? 0;
-                final carbPer100g = widget.units.isNotEmpty 
+                final carbPer100g = widget.units.isNotEmpty
                     ? (widget.units.firstWhere((u) => (u['idx'] as int?) == 0, orElse: () => widget.units.first)['carb'] as num?)?.toDouble() ?? 1
                     : 1;
                 if (carbPer100g > 0) {
@@ -835,7 +857,6 @@ class _WeightDialogWithUnitsState extends State<_WeightDialogWithUnits> {
 class _ManualProductDialog extends StatefulWidget {
   final FoodProduct? existing;
   const _ManualProductDialog({this.existing});
-
   @override
   State<_ManualProductDialog> createState() => _ManualProductDialogState();
 }
@@ -921,7 +942,8 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
                 TextFormField(
                   controller: _giC,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Гликемический индекс (ГИ)'),
+                  decoration: const InputDecoration(
+                      labelText: 'Гликемический индекс (ГИ)'),
                 ),
               ],
             ),
@@ -950,6 +972,5 @@ class _ManualProductDialogState extends State<_ManualProductDialog> {
           ),
         ],
       );
-
   static double? _p(String s) => s.isEmpty ? null : double.tryParse(s);
 }

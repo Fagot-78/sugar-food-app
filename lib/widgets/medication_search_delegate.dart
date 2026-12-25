@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../services/local_food_service.dart';
+import '../models/medication_entry.dart';
 
-class MedicationSearchDelegate extends SearchDelegate<Map<String, dynamic>?> {
+class MedicationSearchDelegate extends SearchDelegate<MedicationSearchResult?> {
   final LocalFoodService _localService = LocalFoodService();
   Timer? _debounce;
 
@@ -29,16 +30,12 @@ class MedicationSearchDelegate extends SearchDelegate<Map<String, dynamic>?> {
   }
 
   @override
-  Widget buildResults(BuildContext context) {
-    return _buildSearchResults(context);
-  }
+  Widget buildResults(BuildContext context) => _buildList(context);
 
   @override
-  Widget buildSuggestions(BuildContext context) {
-    return _buildSearchResults(context);
-  }
+  Widget buildSuggestions(BuildContext context) => _buildList(context);
 
-  Widget _buildSearchResults(BuildContext context) {
+  Widget _buildList(BuildContext context) {
     if (query.length < 2) {
       return const Center(
         child: Padding(
@@ -47,10 +44,9 @@ class MedicationSearchDelegate extends SearchDelegate<Map<String, dynamic>?> {
         ),
       );
     }
-
     _debounce?.cancel();
-    return FutureBuilder<List<Map<String, dynamic>>>(
-      future: _localService.searchGrlsDrugs(query),
+    return FutureBuilder<List<MedicationSearchResult>>(
+      future: _localService.searchMedications(query),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
@@ -58,8 +54,8 @@ class MedicationSearchDelegate extends SearchDelegate<Map<String, dynamic>?> {
         if (snapshot.hasError) {
           return Center(child: Text('Ошибка: ${snapshot.error}'));
         }
-        final drugs = snapshot.data ?? [];
-        if (drugs.isEmpty) {
+        final results = snapshot.data ?? [];
+        if (results.isEmpty) {
           return const Center(
             child: Padding(
               padding: EdgeInsets.all(24),
@@ -68,21 +64,37 @@ class MedicationSearchDelegate extends SearchDelegate<Map<String, dynamic>?> {
           );
         }
         return ListView.builder(
-          itemCount: drugs.length,
+          itemCount: results.length,
           itemBuilder: (context, index) {
-            final drug = drugs[index];
+            final r = results[index];
             return ListTile(
-              title: Text(drug['trade_name'] as String? ?? ''),
+              title: Text(r.tradeName, maxLines: 1, overflow: TextOverflow.ellipsis),
               subtitle: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (drug['mnn'] != null && (drug['mnn'] as String).isNotEmpty)
-                    Text('МНН: ${drug['mnn']}', style: const TextStyle(fontSize: 12)),
-                  if (drug['dosage_form'] != null && (drug['dosage_form'] as String).isNotEmpty)
-                    Text('Форма: ${drug['dosage_form']}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                  if (r.mnn != null && r.mnn!.isNotEmpty)
+                    Text('МНН: ${r.mnn}', style: const TextStyle(fontSize: 11)),
+                  Row(children: [
+                    Expanded(
+                      child: Text(
+                        r.label,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: r.parseStatus == 'unparsed'
+                              ? Colors.grey.shade600
+                              : Theme.of(context).colorScheme.primary,
+                        ),
+                      ),
+                    ),
+                    if (r.rx == 1)
+                      const Icon(Icons.receipt_long, size: 14, color: Colors.red),
+                    if (r.requiresReconst)
+                      const Icon(Icons.water_drop, size: 14, color: Colors.blue),
+                  ]),
                 ],
               ),
-              onTap: () => close(context, drug),
+              onTap: () => close(context, r),
             );
           },
         );

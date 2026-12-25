@@ -61,12 +61,14 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     List<FoodProduct> recent = [];
     List<FoodProduct> popular = [];
     try {
-      recent = (await _db.getRecentProducts(limit: 10)).map(_fromUsage).toList();
+      recent =
+          (await _db.getRecentProducts(limit: 10)).map(_fromUsage).toList();
     } catch (e) {
       debugPrint('[Search] getRecentProducts error: $e');
     }
     try {
-      popular = (await _db.getPopularProducts(limit: 10)).map(_fromUsage).toList();
+      popular =
+          (await _db.getPopularProducts(limit: 10)).map(_fromUsage).toList();
     } catch (e) {
       debugPrint('[Search] getPopularProducts error: $e');
     }
@@ -79,7 +81,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
 
   Future<SearchResult> _searchProducts(String query) async {
     final List<FoodProduct> allProducts = [];
-
     try {
       final available = await _localService.isDbAvailable();
       if (available) {
@@ -91,7 +92,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
       debugPrint('[Search] Ошибка поиска в локальной БД: $e');
       debugPrint('[Search] Stack: $stack');
     }
-
     try {
       final manualResults = await _db.searchManualProducts(query);
       allProducts.addAll(manualResults);
@@ -99,14 +99,12 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     } catch (e) {
       debugPrint('[Search] searchManualProducts error: $e');
     }
-
     return SearchResult(products: allProducts);
   }
 
   @override
   Widget buildSuggestions(BuildContext context) {
     final q = query.trim();
-
     if (q.isEmpty) {
       return FutureBuilder<SearchResult>(
         future: _loadRecentAndPopular(),
@@ -120,22 +118,22 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
           final result = snapshot.data!;
           final recent = result.recentProducts;
           final popular = result.popularProducts;
-
           if (recent.isEmpty && popular.isEmpty) {
             return _buildEmptyView(context);
           }
-
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
               if (recent.isNotEmpty) ...[
-                Text('Последние', style: Theme.of(context).textTheme.titleSmall),
+                Text('Последние',
+                    style: Theme.of(context).textTheme.titleSmall),
                 const SizedBox(height: 8),
                 ...recent.map((p) => _buildProductTile(context, p)),
                 const SizedBox(height: 16),
               ],
               if (popular.isNotEmpty) ...[
-                Text('Популярные', style: Theme.of(context).textTheme.titleSmall),
+                Text('Популярные',
+                    style: Theme.of(context).textTheme.titleSmall),
                 const SizedBox(height: 8),
                 ...popular.map((p) => _buildProductTile(context, p)),
               ],
@@ -144,7 +142,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
         },
       );
     }
-
     return FutureBuilder<SearchResult>(
       future: _searchProducts(q),
       builder: (context, snapshot) {
@@ -155,13 +152,13 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
           return Center(
             child: Padding(
               padding: const EdgeInsets.all(24),
-              child: Text('Ошибка загрузки: ${snapshot.error}', textAlign: TextAlign.center),
+              child: Text('Ошибка загрузки: ${snapshot.error}',
+                  textAlign: TextAlign.center),
             ),
           );
         }
         final result = snapshot.data!;
         final products = result.products;
-
         if (products.isEmpty) {
           return Center(
             child: Padding(
@@ -174,7 +171,6 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
             ),
           );
         }
-
         return ListView.builder(
           itemCount: products.length,
           itemBuilder: (context, index) {
@@ -195,38 +191,64 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
     return Colors.red;
   }
 
-  /// Плитка продукта с новой разметкой
+  /// Плитка продукта с брендом и обводкой ГИ по measured
   Widget _buildProductTile(BuildContext context, FoodProduct product) {
     final gi = product.gi;
     final giColor = gi != null ? _getGiColor(gi) : null;
-    final isCalculated = product.giSource == 'calculated';
+    final isMeasured = product.giSource == 'measured';
+    final hasBrand =
+        product.brands != null && product.brands!.trim().isNotEmpty;
 
     return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      contentPadding:
+          const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       title: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(
-            child: Text(
-              product.name,
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  product.name,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    height: 1.2,
+                  ),
+                  // Если есть бренд — имя в 1 строку, иначе в 2. Итого не больше 2 строк.
+                  maxLines: hasBrand ? 1 : 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                if (hasBrand)
+                  Text(
+                    product.brands!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Colors.grey.shade500,
+                      height: 1.2,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+              ],
             ),
           ),
           if (gi != null)
             Container(
               margin: const EdgeInsets.only(left: 8),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
                 color: giColor!.withOpacity(0.15),
                 borderRadius: BorderRadius.circular(6),
+                // Обводка: тёмно-зелёная для measured, красная для остальных
                 border: Border.all(
-                  color: isCalculated 
-                      ? Colors.grey.shade400 
-                      : giColor.withOpacity(0.5),
-                  width: isCalculated ? 1.5 : 1,
-                  style: isCalculated ? BorderStyle.solid : BorderStyle.solid,
+                  color: isMeasured
+                      ? Colors.green.shade800
+                      : Colors.red.shade400,
+                  width: 1.5,
                 ),
               ),
               child: Column(
@@ -235,7 +257,9 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
                   Text(
                     'ГИ',
                     style: TextStyle(
-                      color: isCalculated ? Colors.grey.shade600 : giColor,
+                      color: isMeasured
+                          ? Colors.green.shade800
+                          : Colors.red.shade400,
                       fontSize: 9,
                       fontWeight: FontWeight.bold,
                     ),
@@ -244,7 +268,9 @@ class FoodSearchDelegate extends SearchDelegate<FoodProduct?> {
                     '$gi',
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      color: isCalculated ? Colors.grey.shade700 : giColor,
+                      color: isMeasured
+                          ? Colors.green.shade900
+                          : Colors.red.shade700,
                       fontSize: 11,
                       fontWeight: FontWeight.bold,
                       height: 1.1,

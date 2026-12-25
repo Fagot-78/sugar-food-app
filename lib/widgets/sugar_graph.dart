@@ -41,8 +41,10 @@ class SugarGraph extends StatelessWidget {
     final vMin = values.reduce((a, b) => a < b ? a : b);
     final vMax = values.reduce((a, b) => a > b ? a : b);
     final pad = ((vMax - vMin).abs() < 1 ? 1.0 : (vMax - vMin) * 0.15);
-    final minY = (vMin - pad).floorToDouble();
-    final maxY = (vMax + pad).ceilToDouble();
+    final minY = (vMin < lo ? vMin : lo) - pad < 0
+        ? 0.0
+        : ((vMin < lo ? vMin : lo) - pad).floorToDouble();
+    final maxY = ((vMax > hi ? vMax : hi) + pad).ceilToDouble();
     final xInterval = maxDays / 6;
     final theme = Theme.of(context);
 
@@ -120,6 +122,22 @@ class SugarGraph extends StatelessWidget {
                   belowBarData: BarAreaData(show: false),
                 ),
               ],
+              extraLinesData: ExtraLinesData(
+                horizontalLines: [
+                  HorizontalLine(
+                    y: lo,
+                    color: Colors.green.withOpacity(0.6),
+                    strokeWidth: 1,
+                    dashArray: [6, 4],
+                  ),
+                  HorizontalLine(
+                    y: hi,
+                    color: Colors.red.withOpacity(0.6),
+                    strokeWidth: 1,
+                    dashArray: [6, 4],
+                  ),
+                ],
+              ),
               lineTouchData: LineTouchData(
                 touchTooltipData: LineTouchTooltipData(
                   getTooltipItems: (touchedSpots) => touchedSpots.map((spot) {

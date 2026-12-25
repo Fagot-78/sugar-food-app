@@ -10,7 +10,6 @@ import '../services/export_service.dart';
 
 class BackupScreen extends StatefulWidget {
   const BackupScreen({super.key});
-
   @override
   State<BackupScreen> createState() => _BackupScreenState();
 }
@@ -23,7 +22,6 @@ class _BackupScreenState extends State<BackupScreen> {
   String? _lastBackupPath;
   String _status = '';
 
-  /// Выбор папки с fallback на Downloads
   Future<String?> _chooseDir() async {
     final dir = await FilePicker.platform.getDirectoryPath();
     return dir ?? '/storage/emulated/0/Download';
@@ -71,7 +69,7 @@ class _BackupScreenState extends State<BackupScreen> {
                 children: [
                   Text('Экспорт данных (JSON)', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
-                  const Text('Создаёт JSON-файл со всеми данными. Можно выбрать папку.',
+                  const Text('Создаёт JSON-файл со всеми данными, включая ГН продуктов.',
                       style: TextStyle(fontSize: 13, color: Colors.grey)),
                   const SizedBox(height: 16),
                   FilledButton.icon(
@@ -99,13 +97,13 @@ class _BackupScreenState extends State<BackupScreen> {
                 children: [
                   Text('База продуктов', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
-                  const Text('Копирует products.db в выбранную папку.',
+                  const Text('Копирует food_database.db в выбранную папку.',
                       style: TextStyle(fontSize: 13, color: Colors.grey)),
                   const SizedBox(height: 16),
                   OutlinedButton.icon(
                     onPressed: _isExporting ? null : _backupProductsDb,
                     icon: const Icon(Icons.dataset),
-                    label: const Text('Бэкап базы продуктов (products.db)'),
+                    label: const Text('Бэкап базы продуктов (food_database.db)'),
                   ),
                 ],
               ),
@@ -120,7 +118,7 @@ class _BackupScreenState extends State<BackupScreen> {
                 children: [
                   Text('Импорт данных', style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
-                  const Text('Загружает данные из JSON-файла. Существующие записи не удаляются.',
+                  const Text('Загружает данные из JSON-файла. Существующие записи не удаляются. Поле gn_per_100g восстанавливается автоматически.',
                       style: TextStyle(fontSize: 13, color: Colors.grey)),
                   const SizedBox(height: 16),
                   OutlinedButton.icon(
@@ -162,7 +160,6 @@ class _BackupScreenState extends State<BackupScreen> {
     try {
       await AppLogger.log('Начинаю экспорт бэкапа в $targetDir');
       final db = await _db.database;
-
       final allSugar = await db.query('sugar_records');
       final allMeals = await db.query('meal_entries');
       final allProducts = await db.query('meal_products');
@@ -170,48 +167,40 @@ class _BackupScreenState extends State<BackupScreen> {
       final allMedEntries = await db.query('medication_entries');
       final allMedProducts = await db.query('medication_products');
 
-      final sugarSeen = <String>{};
+      // Экспортируем ВСЕ записи без дедупликации, чтобы ничего не потерять.
       final sugarRecords = <Map<String, dynamic>>[];
       for (final record in allSugar) {
-        final key = '${record['date_time']}|${record['value']}|${record['context']}';
-        if (sugarSeen.add(key)) sugarRecords.add(record);
+        if (record['visible'] == 0) continue;
+        sugarRecords.add(record);
       }
-      final mealSeen = <String>{};
       final mealEntries = <Map<String, dynamic>>[];
       for (final meal in allMeals) {
-        final key = '${meal['date']}|${meal['meal_type']}';
-        if (mealSeen.add(key)) mealEntries.add(meal);
+        if (meal['visible'] == 0) continue;
+        mealEntries.add(meal);
       }
-      final productSeen = <String>{};
       final mealProducts = <Map<String, dynamic>>[];
+      int productsWithGn = 0;
       for (final product in allProducts) {
-        final key = '${product['meal_id']}|${product['product_name']}|${product['weight_g']}';
-        if (productSeen.add(key)) mealProducts.add(product);
+        mealProducts.add(product);
+        if (product['gn_per_100g'] != null) productsWithGn++;
       }
-      final manualSeen = <String>{};
       final manualProducts = <Map<String, dynamic>>[];
       for (final product in allManual) {
-        final name = product['name'] as String?;
-        if (name != null && manualSeen.add(name)) {
-    final gi = product['gi'];
-    if (gi != null) product['gi'] = gi;
-    manualProducts.add(product);
-  }
+        if (product['visible'] == 0) continue;
+        manualProducts.add(product);
       }
-      final medEntrySeen = <String>{};
       final medEntries = <Map<String, dynamic>>[];
       for (final entry in allMedEntries) {
-        if (medEntrySeen.add('${entry['date_time']}')) medEntries.add(entry);
+        if (entry['visible'] == 0) continue;
+        medEntries.add(entry);
       }
-      final medProductSeen = <String>{};
       final medProducts = <Map<String, dynamic>>[];
       for (final product in allMedProducts) {
-        final key = '${product['medication_id']}|${product['product_name']}|${product['amount']}|${product['unit']}|${product['dosage']}';
-        if (medProductSeen.add(key)) medProducts.add(product);
+        medProducts.add(product);
       }
 
       final backupData = {
-        'version': '1.2',
+        'version': '1.3',
         'export_date': DateTime.now().toIso8601String(),
         'sugar_records': sugarRecords,
         'meal_entries': mealEntries,
@@ -219,24 +208,29 @@ class _BackupScreenState extends State<BackupScreen> {
         'manual_products': manualProducts,
         'medication_entries': medEntries,
         'medication_products': medProducts,
+        'stats': {
+          'products_with_gn': productsWithGn,
+          'products_total': mealProducts.length,
+        },
       };
-
       final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
       final dirObj = Directory(targetDir);
       if (!await dirObj.exists()) throw Exception('Папка недоступна: $targetDir');
       final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-');
       final backupFile = File('$targetDir/sugar_tracker_backup_$timestamp.json');
       await backupFile.writeAsString(jsonString);
-
       setState(() {
         _isExporting = false;
         _lastBackupPath = backupFile.path;
         _status = '✓ Экспорт завершён:\n'
-            'Сахар: ${sugarRecords.length}\nПриёмы пищи: ${mealEntries.length}\n'
-            'Продукты: ${mealProducts.length}\nРучные: ${manualProducts.length}\n'
-            'Приёмы лекарств: ${medEntries.length}\nЛекарства: ${medProducts.length}';
+            'Сахар: ${sugarRecords.length}\n'
+            'Приёмы пищи: ${mealEntries.length}\n'
+            'Продукты: ${mealProducts.length} (с ГН: $productsWithGn)\n'
+            'Ручные: ${manualProducts.length}\n'
+            'Приёмы лекарств: ${medEntries.length}\n'
+            'Лекарства: ${medProducts.length}';
       });
-      await AppLogger.log('Экспорт завершён: ${backupFile.path}', level: 'SUCCESS');
+      await AppLogger.log('Экспорт завершён: ${backupFile.path} (с ГН: $productsWithGn/${mealProducts.length})', level: 'SUCCESS');
     } catch (e) {
       setState(() { _isExporting = false; _status = 'Ошибка экспорта: $e'; });
       await AppLogger.log('Ошибка экспорта: $e', level: 'ERROR');
@@ -247,24 +241,26 @@ class _BackupScreenState extends State<BackupScreen> {
     final targetDir = await _chooseDir();
     if (targetDir == null) return;
     try {
-      await AppLogger.log('Начинаю бэкап products.db в $targetDir');
+      await AppLogger.log('Начинаю бэкап food_database.db в $targetDir');
       final dir = await getApplicationDocumentsDirectory();
-      final srcFile = File(join(dir.path, 'products.db'));
+      final srcFile = File(join(dir.path, 'food_database.db'));
       if (!await srcFile.exists()) {
-        setState(() => _status = 'products.db не найден (база не загружена)');
+        setState(() => _status = 'food_database.db не найден (база не загружена)');
         return;
       }
       final dirObj = Directory(targetDir);
       if (!await dirObj.exists()) throw Exception('Папка недоступна: $targetDir');
       final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-');
-      final dstFile = File(join(targetDir, 'products_backup_$timestamp.db'));
+      final dstFile = File(join(targetDir, 'food_database_backup_$timestamp.db'));
       await srcFile.copy(dstFile.path);
       final sizeMb = (await dstFile.length()) / (1024 * 1024);
-      setState(() => _status = '✓ products.db скопирован\nРазмер: ${sizeMb.toStringAsFixed(1)} МБ\nПуть: ${dstFile.path}');
-      await AppLogger.log('Бэкап products.db: ${dstFile.path}', level: 'SUCCESS');
+      setState(() => _status = '✓ food_database.db скопирован\n'
+          'Размер: ${sizeMb.toStringAsFixed(1)} МБ\n'
+          'Путь: ${dstFile.path}');
+      await AppLogger.log('Бэкап food_database.db: ${dstFile.path}', level: 'SUCCESS');
     } catch (e) {
-      setState(() => _status = 'Ошибка бэкапа products.db: $e');
-      await AppLogger.log('Ошибка бэкапа products.db: $e', level: 'ERROR');
+      setState(() => _status = 'Ошибка бэкапа food_database.db: $e');
+      await AppLogger.log('Ошибка бэкапа food_database.db: $e', level: 'ERROR');
     }
   }
 
@@ -295,9 +291,9 @@ class _BackupScreenState extends State<BackupScreen> {
       if (!await file.exists()) throw Exception('Файл не найден: $filePath');
       final jsonString = await file.readAsString();
       final data = jsonDecode(jsonString) as Map<String, dynamic>;
-
       int importedSugar = 0, importedMeals = 0, importedProducts = 0;
       int importedManual = 0, importedMedEntries = 0, importedMedProducts = 0;
+      int productsWithGn = 0;
       final db = await _db.database;
 
       Future<void> importList(String table, String key, void Function() inc) async {
@@ -307,7 +303,12 @@ class _BackupScreenState extends State<BackupScreen> {
             final id = map['id'] as int?;
             if (id != null && await _db.recordExists(table, id)) continue;
             final filtered = await _filterForTable(table, map);
+            // Восстановленные записи помечаем как несинхронизированные:
+            // при первой же синхронизации они уйдут на сервер, а сервер
+            // сопоставит их по времени/составу и не создаст дублей.
+            filtered['synced'] = 0;
             await db.insert(table, filtered);
+            if (table == 'meal_products' && filtered['gn_per_100g'] != null) productsWithGn++;
             inc();
           }
         }
@@ -319,14 +320,17 @@ class _BackupScreenState extends State<BackupScreen> {
       await importList('manual_products', 'manual_products', () => importedManual++);
       await importList('medication_entries', 'medication_entries', () => importedMedEntries++);
       await importList('medication_products', 'medication_products', () => importedMedProducts++);
-
       setState(() {
         _isImporting = false;
-        _status = '✓ Импорт завершён:\nСахар: $importedSugar\nПриёмы пищи: $importedMeals\n'
-            'Продукты: $importedProducts\nРучные: $importedManual\n'
-            'Приёмы лекарств: $importedMedEntries\nЛекарства: $importedMedProducts';
+        _status = '✓ Импорт завершён:\n'
+            'Сахар: $importedSugar\n'
+            'Приёмы пищи: $importedMeals\n'
+            'Продукты: $importedProducts (с ГН: $productsWithGn)\n'
+            'Ручные: $importedManual\n'
+            'Приёмы лекарств: $importedMedEntries\n'
+            'Лекарства: $importedMedProducts';
       });
-      await AppLogger.log('Импорт завершён', level: 'SUCCESS');
+      await AppLogger.log('Импорт завершён (с ГН: $productsWithGn/$importedProducts)', level: 'SUCCESS');
     } catch (e) {
       setState(() { _isImporting = false; _status = 'Ошибка импорта: $e'; });
       await AppLogger.log('Ошибка импорта: $e', level: 'ERROR');

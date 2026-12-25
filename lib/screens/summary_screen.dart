@@ -10,7 +10,6 @@ import '../widgets/sugar_graph.dart';
 
 class SummaryScreen extends StatefulWidget {
   const SummaryScreen({super.key});
-
   @override
   State<SummaryScreen> createState() => _SummaryScreenState();
 }
@@ -33,19 +32,22 @@ class _SummaryScreenState extends State<SummaryScreen> {
   double _avgProteins = 0;
   double _avgFats = 0;
   double _avgCarbs = 0;
+  double _avgGn = 0;
   int _daysWithMeals = 0;
   int _daysWithinCalorieGoal = 0;
   double _calorieGoal = 2500;
+  double _minCalorieGoal = 1500;
   double _minSugarRange = 4.0;
   double _maxSugarRange = 7.0;
   List<FlSpot> _calorieSpots = [];
+  List<FlSpot> _gnSpots = [];
   double _calorieMaxDays = 1;
+  double _gnMaxDays = 1;
   final Map<int, double> _hourlySugarAvg = {};
   final Map<int, int> _hourlySugarCount = {};
   double _hourlyYMax = 0;
   final Map<String, double> _contextSugarAvg = {};
   final Map<String, int> _contextSugarCount = {};
-
   static const List<({String key, String label, Color color})> _contextMeta = [
     (key: 'fasting',     label: 'Натощак',    color: Color(0xFF1E88E5)),
     (key: 'before_meal', label: 'До еды',     color: Color(0xFF43A047)),
@@ -82,18 +84,30 @@ class _SummaryScreenState extends State<SummaryScreen> {
     }
   }
 
+  /// Дневная шкала ГН: ≤80 / 81-119 / ≥120
+  Color _gnDayColor(double gn) {
+    if (gn <= 80) return Colors.green.shade700;
+    if (gn <= 119) return Colors.orange.shade700;
+    return Colors.red.shade700;
+  }
+
+  String _gnDayLabel(double gn) {
+    if (gn <= 80) return 'низкая';
+    if (gn <= 119) return 'средняя';
+    return 'высокая';
+  }
+
   Future<void> _loadSummary() async {
     setState(() => _isLoading = true);
     try {
       final prefs = await SharedPreferences.getInstance();
       _calorieGoal = prefs.getDouble('calorie_max') ?? 2500.0;
+      _minCalorieGoal = prefs.getDouble('calorie_min') ?? 1500.0;
       _minSugarRange = prefs.getDouble('min_sugar') ?? 4.0;
       _maxSugarRange = prefs.getDouble('max_sugar') ?? 7.0;
     } catch (_) {}
-
     final start = _range.start;
     final end = _range.end;
-
     List<SugarRecord> sugarRecords = [];
     try {
       final all = await _db.getSugarRecords();
@@ -103,7 +117,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
     } catch (e) {
       print('[Summary] Ошибка загрузки сахара: $e');
     }
-
     List<MealEntry> meals = [];
     try {
       final all = await _db.getAllMealEntries();
@@ -113,7 +126,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
     } catch (e) {
       print('[Summary] Ошибка загрузки питания: $e');
     }
-
     double avgSugar = 0, minSugar = 0, maxSugar = 0;
     int sugarInNormal = 0;
     if (sugarRecords.isNotEmpty) {
@@ -124,7 +136,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
       sugarInNormal =
           values.where((v) => v >= _minSugarRange && v <= _maxSugarRange).length;
     }
-
     final hourSums = <int, double>{};
     final hourCounts = <int, int>{};
     for (final r in sugarRecords) {
@@ -139,7 +150,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
       hourlyAvg[entry.key] = avg;
       if (avg > hourlyYMax) hourlyYMax = avg;
     }
-
     final contextSums = <String, double>{};
     final contextCounts = <String, int>{};
     for (final r in sugarRecords) {
@@ -151,17 +161,16 @@ class _SummaryScreenState extends State<SummaryScreen> {
     for (final entry in contextSums.entries) {
       contextAvg[entry.key] = entry.value / contextCounts[entry.key]!;
     }
-
     final mealsByDay = <String, List<MealEntry>>{};
     for (final meal in meals) {
       final key =
           '${meal.dateTime.year}-${meal.dateTime.month.toString().padLeft(2, '0')}-${meal.dateTime.day.toString().padLeft(2, '0')}';
       mealsByDay.putIfAbsent(key, () => []).add(meal);
     }
-
-    double totalCalories = 0, totalProteins = 0, totalFats = 0, totalCarbs = 0;
+    double totalCalories = 0, totalProteins = 0, totalFats = 0, totalCarbs = 0, totalGn = 0;
     int daysWithinGoal = 0;
     final calorieByDay = <String, double>{};
+    final gnByDay = <String, double>{};
     for (final entry in mealsByDay.entries) {
       final dayCalories =
           entry.value.fold(0.0, (sum, meal) => sum + meal.totalCalories);
@@ -171,14 +180,17 @@ class _SummaryScreenState extends State<SummaryScreen> {
           entry.value.fold(0.0, (sum, meal) => sum + meal.totalFats);
       final dayCarbs =
           entry.value.fold(0.0, (sum, meal) => sum + meal.totalCarbs);
+      final dayGn =
+          entry.value.fold(0.0, (sum, meal) => sum + meal.totalGn);
       calorieByDay[entry.key] = dayCalories;
+      gnByDay[entry.key] = dayGn;
       totalCalories += dayCalories;
       totalProteins += dayProteins;
       totalFats += dayFats;
       totalCarbs += dayCarbs;
-      if (dayCalories <= _calorieGoal) daysWithinGoal++;
+      totalGn += dayGn;
+      if (dayCalories >= _minCalorieGoal && dayCalories <= _calorieGoal) daysWithinGoal++;
     }
-
     final daysWithMeals = mealsByDay.length;
     final avgCalories =
         daysWithMeals > 0 ? (totalCalories / daysWithMeals) : 0.0;
@@ -186,20 +198,21 @@ class _SummaryScreenState extends State<SummaryScreen> {
         daysWithMeals > 0 ? (totalProteins / daysWithMeals) : 0.0;
     final avgFats = daysWithMeals > 0 ? (totalFats / daysWithMeals) : 0.0;
     final avgCarbs = daysWithMeals > 0 ? (totalCarbs / daysWithMeals) : 0.0;
-
+    final avgGn = daysWithMeals > 0 ? (totalGn / daysWithMeals) : 0.0;
     final periodDays = end.difference(start).inDays <= 0
         ? 1.0
         : end.difference(start).inDays.toDouble();
     final sortedDays = calorieByDay.keys.toList()..sort();
-    final spots = <FlSpot>[];
+    final calorieSpots = <FlSpot>[];
+    final gnSpots = <FlSpot>[];
     for (final key in sortedDays) {
       final parts = key.split('-');
       final date =
           DateTime(int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
       final x = date.difference(start).inDays.toDouble();
-      spots.add(FlSpot(x, calorieByDay[key]!));
+      calorieSpots.add(FlSpot(x, calorieByDay[key]!));
+      gnSpots.add(FlSpot(x, gnByDay[key]!));
     }
-
     if (mounted) {
       setState(() {
         _sugarRecords = sugarRecords;
@@ -212,10 +225,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
         _avgProteins = avgProteins;
         _avgFats = avgFats;
         _avgCarbs = avgCarbs;
+        _avgGn = avgGn;
         _daysWithMeals = daysWithMeals;
         _daysWithinCalorieGoal = daysWithinGoal;
-        _calorieSpots = spots;
+        _calorieSpots = calorieSpots;
+        _gnSpots = gnSpots;
         _calorieMaxDays = periodDays;
+        _gnMaxDays = periodDays;
         _hourlySugarAvg
           ..clear()
           ..addAll(hourlyAvg);
@@ -290,6 +306,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     const SizedBox(height: 16),
                     _buildCalorieGraph(theme),
                     const SizedBox(height: 24),
+                    _buildGnGraph(theme),
+                    const SizedBox(height: 24),
                   ],
                   if (_sugarRecords.isEmpty && _daysWithMeals == 0)
                     Center(
@@ -322,13 +340,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
         spots.add(FlSpot(h.toDouble(), _hourlySugarAvg[h]!));
       }
     }
-
     double yMin = _hourlySugarAvg.values.reduce((a, b) => a < b ? a : b);
     double yMax = _hourlySugarAvg.values.reduce((a, b) => a > b ? a : b);
+    if (yMin > _minSugarRange) yMin = _minSugarRange;
+    if (yMax < _maxSugarRange) yMax = _maxSugarRange;
     final yPad = ((yMax - yMin).abs() < 1 ? 1.0 : (yMax - yMin) * 0.2);
     yMin = (yMin - yPad).clamp(0.0, double.infinity);
     yMax = yMax + yPad;
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -435,6 +453,22 @@ class _SummaryScreenState extends State<SummaryScreen> {
                   ),
                 ),
               ],
+              extraLinesData: ExtraLinesData(
+                horizontalLines: [
+                  HorizontalLine(
+                    y: _minSugarRange,
+                    color: Colors.green.withOpacity(0.6),
+                    strokeWidth: 1,
+                    dashArray: [6, 4],
+                  ),
+                  HorizontalLine(
+                    y: _maxSugarRange,
+                    color: Colors.red.withOpacity(0.6),
+                    strokeWidth: 1,
+                    dashArray: [6, 4],
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -446,9 +480,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     final presentContexts = _contextMeta
         .where((m) => _contextSugarAvg.containsKey(m.key))
         .toList();
-
     if (presentContexts.isEmpty) return const SizedBox.shrink();
-
     final barGroups = <BarChartGroupData>[];
     for (int i = 0; i < presentContexts.length; i++) {
       final meta = presentContexts[i];
@@ -470,12 +502,10 @@ class _SummaryScreenState extends State<SummaryScreen> {
         ),
       );
     }
-
     final maxYValue = presentContexts
         .map((m) => _contextSugarAvg[m.key]!)
         .reduce((a, b) => a > b ? a : b);
     final chartMaxY = (maxYValue * 1.25).clamp(8.0, double.infinity);
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -647,6 +677,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
     final goalPercent = _daysWithMeals > 0
         ? (_daysWithinCalorieGoal / _daysWithMeals * 100).round()
         : 0;
+    final gnColor = _gnDayColor(_avgGn);
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -660,9 +691,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('${_avgCalories.round()}',
                     style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.orange)),
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.orange)),
               ],
             ),
             const SizedBox(height: 12),
@@ -672,6 +703,8 @@ class _SummaryScreenState extends State<SummaryScreen> {
                 _statColumn('Белки', _avgProteins.toStringAsFixed(1), Colors.red),
                 _statColumn('Жиры', _avgFats.toStringAsFixed(1), Colors.blue),
                 _statColumn('Углеводы', _avgCarbs.toStringAsFixed(1), Colors.brown),
+                _statColumn('ГН', _avgGn.toStringAsFixed(0), gnColor,
+                    subtitle: _gnDayLabel(_avgGn)),
               ],
             ),
             const SizedBox(height: 12),
@@ -690,12 +723,13 @@ class _SummaryScreenState extends State<SummaryScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text('Дней в цели (${_calorieGoal.round()} ккал)',
+                Text(
+                    'Дней в цели (${_minCalorieGoal.round()}–${_calorieGoal.round()} ккал)',
                     style: TextStyle(color: Colors.grey.shade600)),
                 Text('$goalPercent%',
                     style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: goalPercent >= 70 ? Colors.green : Colors.orange)),
+                      fontWeight: FontWeight.bold,
+                      color: goalPercent >= 70 ? Colors.green : Colors.orange)),
               ],
             ),
           ],
@@ -711,7 +745,6 @@ class _SummaryScreenState extends State<SummaryScreen> {
     final maxY = (yMax * 1.15).ceilToDouble();
     final xInterval =
         (_calorieMaxDays / 6).ceilToDouble().clamp(1.0, double.infinity);
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -722,9 +755,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
           child: LineChart(
             LineChartData(
               gridData: FlGridData(
-                  show: true,
-                  drawHorizontalLine: true,
-                  drawVerticalLine: false),
+                show: true,
+                drawHorizontalLine: true,
+                drawVerticalLine: false),
               titlesData: FlTitlesData(
                 leftTitles: AxisTitles(
                   sideTitles: SideTitles(
@@ -773,6 +806,35 @@ class _SummaryScreenState extends State<SummaryScreen> {
                       show: true, color: Colors.orange.withOpacity(0.1)),
                 ),
               ],
+              extraLinesData: ExtraLinesData(
+                horizontalLines: [
+                  HorizontalLine(
+                    y: _minCalorieGoal,
+                    color: Colors.green.withOpacity(0.6),
+                    strokeWidth: 1,
+                    dashArray: [6, 4],
+                    label: HorizontalLineLabel(
+                      show: true,
+                      alignment: Alignment.topRight,
+                      style: const TextStyle(
+                          fontSize: 9, color: Colors.green),
+                      labelResolver: (_) => '${_minCalorieGoal.round()}',
+                    ),
+                  ),
+                  HorizontalLine(
+                    y: _calorieGoal,
+                    color: Colors.red.withOpacity(0.6),
+                    strokeWidth: 1,
+                    dashArray: [6, 4],
+                    label: HorizontalLineLabel(
+                      show: true,
+                      alignment: Alignment.topRight,
+                      style: const TextStyle(fontSize: 9, color: Colors.red),
+                      labelResolver: (_) => '${_calorieGoal.round()}',
+                    ),
+                  ),
+                ],
+              ),
               lineTouchData: LineTouchData(
                 touchTooltipData: LineTouchTooltipData(
                   getTooltipItems: (touchedSpots) => touchedSpots
@@ -791,7 +853,120 @@ class _SummaryScreenState extends State<SummaryScreen> {
     );
   }
 
-  Widget _statColumn(String label, String value, Color color) {
+  /// График ГН по дням — дневная шкала (≤80 / 81-119 / ≥120)
+  Widget _buildGnGraph(ThemeData theme) {
+    if (_gnSpots.isEmpty) return const SizedBox.shrink();
+    final yValues = _gnSpots.map((s) => s.y).toList();
+    final yMax = yValues.reduce((a, b) => a > b ? a : b);
+    final maxY = (yMax * 1.15).clamp(20.0, double.infinity);
+    final xInterval =
+        (_gnMaxDays / 6).ceilToDouble().clamp(1.0, double.infinity);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('Гликемическая нагрузка по дням',
+                style: theme.textTheme.titleMedium),
+            const SizedBox(width: 8),
+            Icon(Icons.monitor_heart, size: 18, color: Colors.grey.shade600),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Суммарная ГН приёма пищи за день. Цвет точки: 🟢 ≤80 · 🟡 81–119 · 🔴 ≥120',
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 200,
+          child: LineChart(
+            LineChartData(
+              gridData: FlGridData(
+                show: true,
+                drawHorizontalLine: true,
+                drawVerticalLine: false),
+              titlesData: FlTitlesData(
+                leftTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 40,
+                    getTitlesWidget: (value, meta) =>
+                        Text(value.round().toString(),
+                            style: const TextStyle(fontSize: 10)),
+                  ),
+                ),
+                bottomTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 30,
+                    interval: xInterval,
+                    getTitlesWidget: (value, meta) {
+                      final date =
+                          _range.start.add(Duration(days: value.round()));
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text('${date.day}.${date.month}',
+                            style: const TextStyle(fontSize: 9)),
+                      );
+                    },
+                  ),
+                ),
+                topTitles:
+                    AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                rightTitles:
+                    AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              borderData: FlBorderData(show: false),
+              minX: 0,
+              maxX: _gnMaxDays,
+              minY: 0,
+              maxY: maxY,
+              lineBarsData: [
+                LineChartBarData(
+                  spots: _gnSpots,
+                  isCurved: true,
+                  color: Colors.teal.shade700,
+                  barWidth: 2,
+                  isStrokeCapRound: true,
+                  dotData: FlDotData(
+                    show: true,
+                    getDotPainter: (spot, percent, barData, index) {
+                      final v = spot.y;
+                      return FlDotCirclePainter(
+                        radius: 5,
+                        color: _gnDayColor(v),
+                        strokeWidth: 1.5,
+                        strokeColor: Colors.white,
+                      );
+                    },
+                  ),
+                  belowBarData: BarAreaData(
+                      show: true, color: Colors.teal.withOpacity(0.08)),
+                ),
+              ],
+              lineTouchData: LineTouchData(
+                touchTooltipData: LineTouchTooltipData(
+                  getTooltipItems: (touchedSpots) => touchedSpots
+                      .map((spot) {
+                        final v = spot.y;
+                        final label = _gnDayLabel(v);
+                        return LineTooltipItem(
+                          'ГН: ${v.toStringAsFixed(0)} ($label)',
+                          TextStyle(color: _gnDayColor(v), fontSize: 12, fontWeight: FontWeight.bold),
+                        );
+                      })
+                      .toList(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _statColumn(String label, String value, Color color, {String? subtitle}) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -800,6 +975,9 @@ class _SummaryScreenState extends State<SummaryScreen> {
         Text(value,
             style: TextStyle(
                 fontSize: 18, fontWeight: FontWeight.bold, color: color)),
+        if (subtitle != null)
+          Text(subtitle,
+              style: TextStyle(fontSize: 9, color: color.withOpacity(0.8))),
       ],
     );
   }

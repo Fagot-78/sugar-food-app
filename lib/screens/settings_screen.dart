@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/local_food_service.dart';
 import '../utils/theme_manager.dart';
 import 'diagnostics_screen.dart';
@@ -17,11 +18,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _localService = LocalFoodService();
   int? _dbSizeMb;
   bool _dbAvailable = false;
+  double _minSugar = 4.0;
+  double _maxSugar = 7.0;
+  double _minCalories = 1500;
+  double _maxCalories = 2500;
 
   @override
   void initState() {
     super.initState();
     _loadDbInfo();
+    _loadRanges();
+  }
+
+  Future<void> _loadRanges() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _minSugar = prefs.getDouble('min_sugar') ?? 4.0;
+      _maxSugar = prefs.getDouble('max_sugar') ?? 7.0;
+      _minCalories = prefs.getDouble('calorie_min') ?? 1500.0;
+      _maxCalories = prefs.getDouble('calorie_max') ?? 2500.0;
+    });
+  }
+
+  Future<void> _saveSugarRange() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('min_sugar', _minSugar);
+    await prefs.setDouble('max_sugar', _maxSugar);
+  }
+
+  Future<void> _saveCalorieRange() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('calorie_min', _minCalories);
+    await prefs.setDouble('calorie_max', _maxCalories);
   }
 
   Future<void> _loadDbInfo() async {
@@ -97,6 +126,122 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
               ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text('Целевой диапазон сахара',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: Colors.grey.shade600,
+                    )),
+          ),
+          Card(
+            margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('От', style: TextStyle(fontSize: 12)),
+                            Text('${_minSugar.toStringAsFixed(1)} ммоль/л',
+                                style: Theme.of(context).textTheme.titleLarge),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            const Text('До', style: TextStyle(fontSize: 12)),
+                            Text('${_maxSugar.toStringAsFixed(1)} ммоль/л',
+                                style: Theme.of(context).textTheme.titleLarge),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  RangeSlider(
+                    values: RangeValues(_minSugar, _maxSugar),
+                    min: 2.0,
+                    max: 15.0,
+                    divisions: 52,
+                    labels: RangeLabels(
+                      _minSugar.toStringAsFixed(1),
+                      _maxSugar.toStringAsFixed(1),
+                    ),
+                    onChanged: (values) => setState(() {
+                      _minSugar = values.start;
+                      _maxSugar = values.end;
+                    }),
+                    onChangeEnd: (_) => _saveSugarRange(),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text('Норма калорий (диапазон)',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: Colors.grey.shade600,
+                    )),
+          ),
+          Card(
+            margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('От', style: TextStyle(fontSize: 12)),
+                            Text('${_minCalories.round()} ккал',
+                                style: Theme.of(context).textTheme.titleLarge),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            const Text('До', style: TextStyle(fontSize: 12)),
+                            Text('${_maxCalories.round()} ккал',
+                                style: Theme.of(context).textTheme.titleLarge),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  RangeSlider(
+                    values: RangeValues(_minCalories, _maxCalories),
+                    min: 500,
+                    max: 5000,
+                    divisions: 45,
+                    labels: RangeLabels(
+                      _minCalories.round().toString(),
+                      _maxCalories.round().toString(),
+                    ),
+                    onChanged: (values) => setState(() {
+                      _minCalories = values.start;
+                      _maxCalories = values.end;
+                    }),
+                    onChangeEnd: (_) => _saveCalorieRange(),
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 16),
