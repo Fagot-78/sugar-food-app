@@ -6,10 +6,10 @@ import 'diagnostics_screen.dart';
 import 'sync_screen.dart';
 import 'backup_screen.dart';
 import 'log_viewer_screen.dart';
+import 'glucometer_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
-
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
@@ -75,8 +75,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text('База продуктов',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: Colors.grey.shade600,
-                    )),
+                    color: Colors.grey.shade600)),
           ),
           Card(
             margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -97,8 +96,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text('Данные',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: Colors.grey.shade600,
-                    )),
+                    color: Colors.grey.shade600)),
           ),
           Card(
             margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -107,11 +105,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ListTile(
                   leading: const Icon(Icons.sync),
                   title: const Text('Синхронизация'),
-                  subtitle: const Text('Настройки синхронизации с сервером'),
+                  subtitle:
+                      const Text('Настройки синхронизации с сервером'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.push(
                     context,
-                    MaterialPageRoute(builder: (_) => const SyncScreen()),
+                    MaterialPageRoute(
+                        builder: (_) => const SyncScreen()),
                   ),
                 ),
                 const Divider(height: 1),
@@ -122,7 +122,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.push(
                     context,
-                    MaterialPageRoute(builder: (_) => const BackupScreen()),
+                    MaterialPageRoute(
+                        builder: (_) => const BackupScreen()),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.monitor_heart),
+                  title: const Text('Глюкометр'),
+                  subtitle:
+                      const Text('Accu-Chek Instant по Bluetooth'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const GlucometerScreen()),
                   ),
                 ),
               ],
@@ -133,8 +147,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text('Целевой диапазон сахара',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: Colors.grey.shade600,
-                    )),
+                    color: Colors.grey.shade600)),
           ),
           Card(
             margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -148,9 +161,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('От', style: TextStyle(fontSize: 12)),
+                            const Text('От',
+                                style: TextStyle(fontSize: 12)),
                             Text('${_minSugar.toStringAsFixed(1)} ммоль/л',
-                                style: Theme.of(context).textTheme.titleLarge),
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge),
                           ],
                         ),
                       ),
@@ -158,9 +174,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            const Text('До', style: TextStyle(fontSize: 12)),
+                            const Text('До',
+                                style: TextStyle(fontSize: 12)),
                             Text('${_maxSugar.toStringAsFixed(1)} ммоль/л',
-                                style: Theme.of(context).textTheme.titleLarge),
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge),
                           ],
                         ),
                       ),
@@ -191,8 +210,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text('Норма калорий (диапазон)',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: Colors.grey.shade600,
-                    )),
+                    color: Colors.grey.shade600)),
           ),
           Card(
             margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -206,9 +224,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('От', style: TextStyle(fontSize: 12)),
+                            const Text('От',
+                                style: TextStyle(fontSize: 12)),
                             Text('${_minCalories.round()} ккал',
-                                style: Theme.of(context).textTheme.titleLarge),
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge),
                           ],
                         ),
                       ),
@@ -216,9 +237,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            const Text('До', style: TextStyle(fontSize: 12)),
+                            const Text('До',
+                                style: TextStyle(fontSize: 12)),
                             Text('${_maxCalories.round()} ккал',
-                                style: Theme.of(context).textTheme.titleLarge),
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge),
                           ],
                         ),
                       ),
@@ -249,8 +273,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text('Внешний вид',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: Colors.grey.shade600,
-                    )),
+                    color: Colors.grey.shade600)),
           ),
           Card(
             margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -267,8 +290,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text('Система',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: Colors.grey.shade600,
-                    )),
+                    color: Colors.grey.shade600)),
           ),
           Card(
             margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -315,8 +337,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       child: Text(
                         'Приложение не является медицинским изделием '
                         'и не заменяет консультацию врача.',
-                        style:
-                            TextStyle(fontSize: 12, color: Colors.black87),
+                        style: TextStyle(
+                            fontSize: 12, color: Colors.black87),
                       ),
                     ),
                   ],
@@ -360,9 +382,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           if (current != null)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-              child: Text('Текущая: ${current.toString().split('.').last}',
-                  style: const TextStyle(fontSize: 12, color: Colors.grey)),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+              child: Text(
+                  'Текущая: ${current.toString().split('.').last}',
+                  style: const TextStyle(
+                      fontSize: 12, color: Colors.grey)),
             ),
         ],
       ),
